@@ -30,49 +30,71 @@ func CRT(src *image.RGBA, p Params) (*image.RGBA, error) {
 		return dst, nil
 	}
 
+	baseOff := src.PixOffset(b.Min.X, b.Min.Y)
+	sPix, sStride := src.Pix, src.Stride
+	w4 := w * 4
+	invZoom := 1.0 / zoom
+	invW2 := 2.0 / float64(w)
+	invH2 := 2.0 / float64(h)
+	wScale := 0.5 * float64(w-1)
+	hScale := 0.5 * float64(h-1)
+	oneMinusMask := 1.0 - mask
+
+	// 1024-entry cosine LUT over [0, 2*pi) for scanlines (cos(fy*pi) has period 2).
+	const cosLUTSize = 1024
+	var cosLUT [cosLUTSize]float64
+	if scan > 0 {
+		for i := 0; i < cosLUTSize; i++ {
+			cosLUT[i] = 1.0 - scan*(0.5+0.5*math.Cos(float64(i)*(2*math.Pi/cosLUTSize)))
+		}
+	}
+
 	for y := 0; y < h; y++ {
-		di := dst.PixOffset(0, y)
-		si := src.PixOffset(b.Min.X, b.Min.Y+y)
+		di := y * dst.Stride
+		drow := dst.Pix[di : di+w4 : di+w4]
+		si := baseOff + y*sStride
+		srow := sPix[si : si+w4 : si+w4]
 		// Normalised [-1,1] coords.
-		v := (float64(y)+0.5)/float64(h)*2 - 1
+		vv := ((float64(y)+0.5)*invH2 - 1) * invZoom
+		vv2 := vv * vv
+		colMod := 0
 		for x := 0; x < w; x++ {
-			u := (float64(x)+0.5)/float64(w)*2 - 1
+			o := x * 4
+			uu := ((float64(x)+0.5)*invW2 - 1) * invZoom
+			r2 := uu*uu + vv2
+			warp := 1 + curvature*r2
+			wu := uu * warp
+			wv := vv * warp
 
-			// Barrel: push coords outward by r^2.
-			uu := u / zoom
-			vv := v / zoom
-			r2 := uu*uu + vv*vv
-			wu := uu * (1 + curvature*r2)
-			wv := vv * (1 + curvature*r2)
-
-			dst.Pix[di+3] = src.Pix[si+3]
+			drow[o+3] = srow[o+3]
 			if wu < -1 || wu > 1 || wv < -1 || wv > 1 {
-				dst.Pix[di], dst.Pix[di+1], dst.Pix[di+2] = 0, 0, 0
-				di += 4
-				si += 4
+				drow[o], drow[o+1], drow[o+2] = 0, 0, 0
+				colMod++
+				if colMod == 3 {
+					colMod = 0
+				}
 				continue
 			}
 
-			fx := (wu + 1) / 2 * float64(w-1)
-			fy := (wv + 1) / 2 * float64(h-1)
-			c := bilinearSample(src, fx, fy)
-			cr, cg, cb := float64(c.R), float64(c.G), float64(c.B)
+			fx := (wu + 1) * wScale
+			fy := (wv + 1) * hScale
+			cr, cg, cb := bilinearRGBFloat(sPix, sStride, baseOff, w, h, fx, fy)
 
 			// Scanlines from the sampled row.
 			if scan > 0 {
-				line := 0.5 + 0.5*math.Cos(fy*math.Pi)
-				m := 1 - scan*line
+				idx := int(fy*(cosLUTSize/2)+0.5) & (cosLUTSize - 1)
+				m := cosLUT[idx]
 				cr, cg, cb = cr*m, cg*m, cb*m
 			}
 			// RGB phosphor stripes across x.
 			if mask > 0 {
-				switch x % 3 {
+				switch colMod {
 				case 0:
-					cg, cb = cg*(1-mask), cb*(1-mask)
+					cg, cb = cg*oneMinusMask, cb*oneMinusMask
 				case 1:
-					cr, cb = cr*(1-mask), cb*(1-mask)
+					cr, cb = cr*oneMinusMask, cb*oneMinusMask
 				default:
-					cr, cg = cr*(1-mask), cg*(1-mask)
+					cr, cg = cr*oneMinusMask, cg*oneMinusMask
 				}
 			}
 			// Edge vignette on the warped radius.
@@ -81,11 +103,13 @@ func CRT(src *image.RGBA, p Params) (*image.RGBA, error) {
 				cr, cg, cb = cr*f, cg*f, cb*f
 			}
 
-			dst.Pix[di] = clampU8(cr)
-			dst.Pix[di+1] = clampU8(cg)
-			dst.Pix[di+2] = clampU8(cb)
-			di += 4
-			si += 4
+			drow[o] = clampU8(cr)
+			drow[o+1] = clampU8(cg)
+			drow[o+2] = clampU8(cb)
+			colMod++
+			if colMod == 3 {
+				colMod = 0
+			}
 		}
 	}
 	return dst, nil

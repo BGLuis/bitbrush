@@ -39,12 +39,29 @@ var variationNames = []string{
 	"horseshoe", "polar", "handkerchief", "disc",
 }
 
+type activeVar struct {
+	k int
+	w float64
+}
+
 type xform struct {
 	a, b, c, d, e, f float64
-	varW             []float64
+	vars             []activeVar
 	weight           float64
 	color            float64 // palette coordinate [0,1]
 	baseHue          float64
+}
+
+const flameHSVLUTSize = 512
+
+var flameHSVLUT [flameHSVLUTSize][3]float64
+
+func init() {
+	for i := 0; i < flameHSVLUTSize; i++ {
+		r, g, b := hsv(float64(i)/flameHSVLUTSize, 0.62, 1)
+		flameHSVLUT[i] = [3]float64{r, g, b}
+	}
+	generators.Register("flame", render)
 }
 
 func render(raw json.RawMessage, w, h int) (*image.RGBA, error) {
@@ -74,10 +91,16 @@ func render(raw json.RawMessage, w, h int) (*image.RGBA, error) {
 			vw[rng.Intn(len(vw))] += rng.Float64()
 		}
 		normalize(vw)
+		var activeVars []activeVar
+		for k, wv := range vw {
+			if wv != 0 {
+				activeVars = append(activeVars, activeVar{k: k, w: wv})
+			}
+		}
 		xf[i] = xform{
 			a: r(), b: r(), c: rng.Float64()*1.2 - 0.6,
 			d: r(), e: r(), f: rng.Float64()*1.2 - 0.6,
-			varW:   vw,
+			vars:   activeVars,
 			weight: 0.15 + rng.Float64(),
 			color:  rng.Float64(),
 		}
@@ -106,15 +129,12 @@ func render(raw json.RawMessage, w, h int) (*image.RGBA, error) {
 		px := t.a*x + t.b*y + t.c
 		py := t.d*x + t.e*y + t.f
 		var vx, vy float64
-		for k, wv := range t.varW {
-			if wv == 0 {
-				continue
-			}
-			ax, ay := variation(k, px, py)
-			vx += wv * ax
-			vy += wv * ay
+		for _, av := range t.vars {
+			ax, ay := variation(av.k, px, py)
+			vx += av.w * ax
+			vy += av.w * ay
 		}
-		return vx, vy, (col + t.color) / 2
+		return vx, vy, (col + t.color) * 0.5
 	}
 
 	// Bounds pass to frame the camera.
@@ -166,11 +186,12 @@ func render(raw json.RawMessage, w, h int) (*image.RGBA, error) {
 			continue
 		}
 		dx, dy := x-cxData, y-cyData
-		r, g, b := hsv(t.baseHue+col*0.15, 0.62, 1)
+		hIdx := int((t.baseHue+col*0.15)*flameHSVLUTSize) & (flameHSVLUTSize - 1)
+		rgb := flameHSVLUT[hIdx]
 		for _, cs := range rot {
 			rx := dx*cs[0] - dy*cs[1]
 			ry := dx*cs[1] + dy*cs[0]
-			accm.Add(int(cx+rx*scale), int(cy+ry*scale), r, g, b)
+			accm.Add(int(cx+rx*scale), int(cy+ry*scale), rgb[0], rgb[1], rgb[2])
 		}
 	}
 
@@ -179,32 +200,38 @@ func render(raw json.RawMessage, w, h int) (*image.RGBA, error) {
 }
 
 func variation(k int, x, y float64) (float64, float64) {
-	r2 := x*x + y*y
-	r := math.Sqrt(r2)
 	switch k {
 	case 1: // sinusoidal
 		return math.Sin(x), math.Sin(y)
 	case 2: // spherical
+		r2 := x*x + y*y
 		if r2 < 1e-9 {
 			r2 = 1e-9
 		}
-		return x / r2, y / r2
+		inv := 1.0 / r2
+		return x * inv, y * inv
 	case 3: // swirl
-		s, c := math.Sin(r2), math.Cos(r2)
+		r2 := x*x + y*y
+		s, c := math.Sincos(r2)
 		return x*s - y*c, x*c + y*s
 	case 4: // horseshoe
+		r := math.Sqrt(x*x + y*y)
 		if r < 1e-9 {
 			r = 1e-9
 		}
-		return (x - y) * (x + y) / r, 2 * x * y / r
+		inv := 1.0 / r
+		return (x - y) * (x + y) * inv, 2 * x * y * inv
 	case 5: // polar
-		return math.Atan2(x, y) / math.Pi, r - 1
+		return math.Atan2(x, y) / math.Pi, math.Sqrt(x*x+y*y) - 1
 	case 6: // handkerchief
+		r := math.Sqrt(x*x + y*y)
 		th := math.Atan2(x, y)
 		return r * math.Sin(th+r), r * math.Cos(th-r)
 	case 7: // disc
+		r := math.Sqrt(x*x + y*y)
 		th := math.Atan2(x, y) / math.Pi
-		return th * math.Sin(math.Pi*r), th * math.Cos(math.Pi*r)
+		s, c := math.Sincos(math.Pi * r)
+		return th * s, th * c
 	default: // linear
 		return x, y
 	}
@@ -270,5 +297,3 @@ func clampf(v, lo, hi float64) float64 {
 	}
 	return v
 }
-
-func init() { generators.Register("flame", render) }

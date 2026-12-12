@@ -52,39 +52,80 @@ func Glitch(src *image.RGBA, p Params) (*image.RGBA, error) {
 	rng := rand.New(rand.NewSource(seed))
 	rowShift := glitchBandShifts(h, sliceCount, maxSliceShift, sliceProbability, rng)
 
-	// Pass 1: wrap-shift every row horizontally by its band's offset.
-	mid := newLike(src)
-	for y := 0; y < h; y++ {
-		si := src.PixOffset(b.Min.X, b.Min.Y+y)
-		di := mid.PixOffset(0, y)
-		dx := rowShift[y]
-		for x := 0; x < w; x++ {
-			sx := ((x-dx)%w + w) % w
-			s, d := si+sx*4, di+x*4
-			mid.Pix[d], mid.Pix[d+1], mid.Pix[d+2], mid.Pix[d+3] =
-				src.Pix[s], src.Pix[s+1], src.Pix[s+2], src.Pix[s+3]
+	var darkenLUT [256]uint8
+	if scanlines {
+		for i := 0; i < 256; i++ {
+			darkenLUT[i] = uint8(float64(i) * 0.82)
 		}
 	}
 
-	// Pass 2: split R left / B right (border-clamped), then scanlines.
+	// Process one row at a time using a single w*4 scratch row instead of
+	// allocating a full intermediate image, and wrap-shift via two copy()s
+	// (zero per-pixel modulo).
+	w4 := w * 4
+	rowBuf := make([]byte, w4)
 	for y := 0; y < h; y++ {
-		mi := mid.PixOffset(0, y)
-		di := dst.PixOffset(0, y)
-		darken := scanlines && y%2 == 1
-		for x := 0; x < w; x++ {
-			rx := clampInt(x-rgbShift, 0, w-1)
-			bx := clampInt(x+rgbShift, 0, w-1)
-			r := mid.Pix[mi+rx*4]
-			g := mid.Pix[mi+x*4+1]
-			bl := mid.Pix[mi+bx*4+2]
-			a := mid.Pix[mi+x*4+3]
-			if darken {
-				r = uint8(float64(r) * 0.82)
-				g = uint8(float64(g) * 0.82)
-				bl = uint8(float64(bl) * 0.82)
+		si := src.PixOffset(b.Min.X, b.Min.Y+y)
+		srow := src.Pix[si : si+w4 : si+w4]
+		di := y * dst.Stride
+		drow := dst.Pix[di : di+w4 : di+w4]
+
+		// Normalize wrap shift to [0, w): dst[x] = src[(x - dx) mod w].
+		dx := rowShift[y] % w
+		if dx < 0 {
+			dx += w
+		}
+		var mid []byte
+		if dx == 0 {
+			mid = srow
+		} else {
+			split := (w - dx) * 4
+			copy(rowBuf[dx*4:], srow[:split])
+			copy(rowBuf[:dx*4], srow[split:])
+			mid = rowBuf
+		}
+
+		darken := scanlines && y&1 == 1
+		if !darken {
+			for x := 0; x < w; x++ {
+				rx := x - rgbShift
+				if rx < 0 {
+					rx = 0
+				} else if rx >= w {
+					rx = w - 1
+				}
+				bx := x + rgbShift
+				if bx < 0 {
+					bx = 0
+				} else if bx >= w {
+					bx = w - 1
+				}
+				d := x * 4
+				drow[d] = mid[rx*4]
+				drow[d+1] = mid[d+1]
+				drow[d+2] = mid[bx*4+2]
+				drow[d+3] = mid[d+3]
 			}
-			d := di + x*4
-			dst.Pix[d], dst.Pix[d+1], dst.Pix[d+2], dst.Pix[d+3] = r, g, bl, a
+		} else {
+			for x := 0; x < w; x++ {
+				rx := x - rgbShift
+				if rx < 0 {
+					rx = 0
+				} else if rx >= w {
+					rx = w - 1
+				}
+				bx := x + rgbShift
+				if bx < 0 {
+					bx = 0
+				} else if bx >= w {
+					bx = w - 1
+				}
+				d := x * 4
+				drow[d] = darkenLUT[mid[rx*4]]
+				drow[d+1] = darkenLUT[mid[d+1]]
+				drow[d+2] = darkenLUT[mid[bx*4+2]]
+				drow[d+3] = mid[d+3]
+			}
 		}
 	}
 

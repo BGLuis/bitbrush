@@ -40,9 +40,9 @@ func labFInv(t float64) float64 {
 // RGBToLab converts a gamma-encoded 8-bit sRGB triple to CIE Lab:
 // sRGB8 -> linear -> XYZ (D65) -> Lab.
 func RGBToLab(r, g, b uint8) Lab {
-	lr := LinearizeChannel(float64(r) / 255)
-	lg := LinearizeChannel(float64(g) / 255)
-	lb := LinearizeChannel(float64(b) / 255)
+	lr := linLUT[r]
+	lg := linLUT[g]
+	lb := linLUT[b]
 
 	x := 0.4124564*lr + 0.3575761*lg + 0.1804375*lb
 	y := 0.2126729*lr + 0.7151522*lg + 0.0721750*lb
@@ -80,7 +80,7 @@ func LabToRGB(c Lab) (r, g, b uint8) {
 // LabToLCh converts Lab to cylindrical LCh. For achromatic colours (C ~ 0)
 // the hue is undefined and reported as 0.
 func LabToLCh(c Lab) LCh {
-	C := math.Hypot(c.A, c.B)
+	C := math.Sqrt(c.A*c.A + c.B*c.B)
 	H := 0.0
 	if C > 1e-8 {
 		H = math.Atan2(c.B, c.A) * 180 / math.Pi
@@ -93,6 +93,6 @@ func LabToLCh(c Lab) LCh {
 
 // LChToLab converts cylindrical LCh back to Lab.
 func LChToLab(c LCh) Lab {
-	h := c.H * math.Pi / 180
-	return Lab{L: c.L, A: c.C * math.Cos(h), B: c.C * math.Sin(h)}
+	sinH, cosH := math.Sincos(c.H * math.Pi / 180)
+	return Lab{L: c.L, A: c.C * cosH, B: c.C * sinH}
 }

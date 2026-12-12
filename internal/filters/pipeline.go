@@ -20,7 +20,10 @@ type PipelineStage struct {
 // src is never mutated. Each stage's output becomes the next stage's input.
 // An empty stages slice returns a clone of src.
 func Pipeline(src *image.RGBA, stages []PipelineStage) (*image.RGBA, error) {
-	cur := cloneRGBA(src)
+	if len(stages) == 0 {
+		return cloneRGBA(src), nil
+	}
+	cur := src
 	for i, st := range stages {
 		out, err := Apply(st.Filter, cur, st.Params)
 		if err != nil {

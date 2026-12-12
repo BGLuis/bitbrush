@@ -24,11 +24,19 @@ func Blur(src *image.RGBA, p Params) (*image.RGBA, error) {
 		return boxBlur(src, radius), nil
 	}
 	// Three box passes approximate a Gaussian (central limit). Split the
-	// radius so the combined support stays close to the requested one.
+	// radius so the combined support stays close to the requested one,
+	// reusing two buffers across all three passes (2 allocs instead of 6).
 	r := max(radius/3, 1)
-	out := boxBlur(src, r)
-	out = boxBlur(out, r)
-	out = boxBlur(out, radius-2*r)
+	r3 := radius - 2*r
+	tmp := newLike(src)
+	out := newLike(src)
+	boxBlurInto(out, src, tmp, r, nil)
+	if r3 > 0 {
+		boxBlurInto(out, out, tmp, r, nil)
+		boxBlurInto(out, out, tmp, r3, src)
+	} else {
+		boxBlurInto(out, out, tmp, r, src)
+	}
 	return out, nil
 }
 

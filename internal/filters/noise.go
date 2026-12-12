@@ -57,3 +57,53 @@ func fractalNoise(x, y float64, octaves, seed int) float64 {
 	}
 	return sum / norm
 }
+
+// rowValueNoise caches vertical lattice interpolation and the current
+// horizontal cell corners while sweeping x monotonically from 0..w-1 along
+// a fixed row y. Produces the exact same values as valueNoise2D(x*stepX, yVal, seed)
+// while avoiding repeated math.Floor and redundant corner hashes.
+type rowValueNoise struct {
+	yi, seed    int
+	v           float64
+	stepX       float64
+	curXi       int
+	left, right float64
+}
+
+func newRowValueNoise(yVal, stepX float64, seed int) rowValueNoise {
+	yi := int(math.Floor(yVal))
+	v := smootherstep(yVal - float64(yi))
+	tl := hashNoise(0, yi, seed)
+	bl := hashNoise(0, yi+1, seed)
+	tr := hashNoise(1, yi, seed)
+	br := hashNoise(1, yi+1, seed)
+	return rowValueNoise{
+		yi:    yi,
+		seed:  seed,
+		v:     v,
+		stepX: stepX,
+		curXi: 0,
+		left:  tl + v*(bl-tl),
+		right: tr + v*(br-tr),
+	}
+}
+
+func (rn *rowValueNoise) at(x int) float64 {
+	fx := float64(x) * rn.stepX
+	xi := int(fx)
+	if xi != rn.curXi {
+		if xi == rn.curXi+1 {
+			rn.left = rn.right
+		} else {
+			tl := hashNoise(xi, rn.yi, rn.seed)
+			bl := hashNoise(xi, rn.yi+1, rn.seed)
+			rn.left = tl + rn.v*(bl-tl)
+		}
+		tr := hashNoise(xi+1, rn.yi, rn.seed)
+		br := hashNoise(xi+1, rn.yi+1, rn.seed)
+		rn.right = tr + rn.v*(br-tr)
+		rn.curXi = xi
+	}
+	u := smootherstep(fx - float64(xi))
+	return rn.left + u*(rn.right-rn.left)
+}

@@ -29,31 +29,46 @@ func Chromatic(src *image.RGBA, p Params) (*image.RGBA, error) {
 	if maxD == 0 {
 		maxD = 1
 	}
+	// In radial mode dx/d * strength*(d/maxD) cancels d identically, so no
+	// per-pixel Hypot/Sqrt is needed.
+	radialFactor := strength / maxD
+	baseOff := src.PixOffset(b.Min.X, b.Min.Y)
+	sPix, sStride := src.Pix, src.Stride
+	w4 := w * 4
 
-	for y := 0; y < h; y++ {
-		di := dst.PixOffset(0, y)
-		si := src.PixOffset(b.Min.X, b.Min.Y+y)
-		for x := 0; x < w; x++ {
-			fx, fy := float64(x), float64(y)
-			var ox, oy float64
-			if radial {
-				dx, dy := fx-cx, fy-cy
-				d := math.Hypot(dx, dy)
-				if d > 1e-6 {
-					scale := strength * (d / maxD)
-					ox, oy = dx/d*scale, dy/d*scale
-				}
-			} else {
-				ox = strength
+	if radial {
+		for y := 0; y < h; y++ {
+			fy := float64(y)
+			oy := (fy - cy) * radialFactor
+			si := baseOff + y*sStride
+			srow := sPix[si : si+w4 : si+w4]
+			di := y * dst.Stride
+			drow := dst.Pix[di : di+w4 : di+w4]
+			for x := 0; x < w; x++ {
+				fx := float64(x)
+				ox := (fx - cx) * radialFactor
+				o := x * 4
+				drow[o] = bilinearChannel(sPix, sStride, baseOff, w, h, fx+ox, fy+oy, 0)
+				drow[o+1] = srow[o+1]
+				drow[o+2] = bilinearChannel(sPix, sStride, baseOff, w, h, fx-ox, fy-oy, 2)
+				drow[o+3] = srow[o+3]
 			}
-			r := bilinearSample(src, fx+ox, fy+oy)
-			bl := bilinearSample(src, fx-ox, fy-oy)
-			dst.Pix[di] = r.R
-			dst.Pix[di+1] = src.Pix[si+1]
-			dst.Pix[di+2] = bl.B
-			dst.Pix[di+3] = src.Pix[si+3]
-			di += 4
-			si += 4
+		}
+	} else {
+		for y := 0; y < h; y++ {
+			fy := float64(y)
+			si := baseOff + y*sStride
+			srow := sPix[si : si+w4 : si+w4]
+			di := y * dst.Stride
+			drow := dst.Pix[di : di+w4 : di+w4]
+			for x := 0; x < w; x++ {
+				fx := float64(x)
+				o := x * 4
+				drow[o] = bilinearChannel(sPix, sStride, baseOff, w, h, fx+strength, fy, 0)
+				drow[o+1] = srow[o+1]
+				drow[o+2] = bilinearChannel(sPix, sStride, baseOff, w, h, fx-strength, fy, 2)
+				drow[o+3] = srow[o+3]
+			}
 		}
 	}
 	return dst, nil

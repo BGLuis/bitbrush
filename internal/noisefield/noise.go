@@ -8,91 +8,99 @@ import "math"
 // results therefore track the shader closely but are not bit-identical to
 // it — that is expected and acceptable for the CPU core.
 
-func mod289(x float64) float64 { return x - math.Floor(x*(1.0/289.0))*289.0 }
+// Precomputed permutation and normalised gradient tables for Ashima Arts'
+// mod-289 simplex noise. Because simplex lattice corners (ix, iy) are exact
+// integers, all mod289/permute/fract/norm operations depend only on integers
+// in [0, 288] — replacing 14 math.Floor calls per snoise with table lookups
+// while producing bit-identical gradients.
+type snoiseGrad struct{ a, h float64 }
 
-func permute(x float64) float64 { return mod289(((x * 34.0) + 1.0) * x) }
+var (
+	perm289 [580]int
+	grad289 [289]snoiseGrad
+)
+
+func init() {
+	const cw = 0.024390243902439 // 1/41
+	for i := 0; i < len(perm289); i++ {
+		m := i % 289
+		perm289[i] = ((m*34 + 1) * m) % 289
+	}
+	for p := 0; p < 289; p++ {
+		t := 2.0*fract(float64(p)*cw) - 1.0
+		h := math.Abs(t) - 0.5
+		ox := math.Floor(t + 0.5)
+		a := t - ox
+		norm := 1.79284291400159 - 0.85373472095314*(a*a+h*h)
+		grad289[p] = snoiseGrad{a: a * norm * 130.0, h: h * norm * 130.0}
+	}
+}
+
+func fastFloorInt(x float64) int {
+	i := int(x)
+	if float64(i) > x {
+		return i - 1
+	}
+	return i
+}
 
 // snoise is Ashima Arts' 2D simplex noise ("webgl-noise", noise2D.glsl),
-// ported scalar-for-scalar from the GLSL. Output is roughly in [-1, 1].
+// matching the GLSL scalar-for-scalar with table-accelerated permutations.
 func snoise(vx, vy float64) float64 {
 	const cx = 0.211324865405187 // (3-sqrt(3))/6
 	const cy = 0.366025403784439 // 0.5*(sqrt(3)-1)
 	const cz = -0.577350269189626
-	const cw = 0.024390243902439 // 1/41
 
 	// First corner.
 	dv := (vx + vy) * cy
-	ix := math.Floor(vx + dv)
-	iy := math.Floor(vy + dv)
+	ixi := fastFloorInt(vx + dv)
+	iyi := fastFloorInt(vy + dv)
 
-	di := (ix + iy) * cx
-	x0x := vx - ix + di
-	x0y := vy - iy + di
+	di := float64(ixi+iyi) * cx
+	x0x := vx - float64(ixi) + di
+	x0y := vy - float64(iyi) + di
 
 	// Other corners.
-	var i1x, i1y float64
+	var i1x, i1y int
+	var x12x, x12y float64
 	if x0x > x0y {
-		i1x, i1y = 1.0, 0.0
+		i1x, i1y = 1, 0
+		x12x = x0x + cx - 1.0
+		x12y = x0y + cx
 	} else {
-		i1x, i1y = 0.0, 1.0
+		i1x, i1y = 0, 1
+		x12x = x0x + cx
+		x12y = x0y + cx - 1.0
 	}
-
-	// x12 = x0.xyxy + C.xxzz, then x12.xy -= i1.
-	x12x := x0x + cx - i1x
-	x12y := x0y + cx - i1y
 	x12z := x0x + cz
 	x12w := x0y + cz
 
-	// Permutations (avoid truncation in the permute polynomial).
-	ix = mod289(ix)
-	iy = mod289(iy)
+	ix := ixi % 289
+	if ix < 0 {
+		ix += 289
+	}
+	iy := iyi % 289
+	if iy < 0 {
+		iy += 289
+	}
 
-	p0 := permute(iy + 0.0)
-	p1 := permute(iy + i1y)
-	p2 := permute(iy + 1.0)
-	p0 = permute(p0 + ix + 0.0)
-	p1 = permute(p1 + ix + i1x)
-	p2 = permute(p2 + ix + 1.0)
-
-	// Gradient contribution falloff.
-	m0 := math.Max(0.5-(x0x*x0x+x0y*x0y), 0.0)
-	m1 := math.Max(0.5-(x12x*x12x+x12y*x12y), 0.0)
-	m2 := math.Max(0.5-(x12z*x12z+x12w*x12w), 0.0)
-	m0 *= m0
-	m0 *= m0
-	m1 *= m1
-	m1 *= m1
-	m2 *= m2
-	m2 *= m2
-
-	// Gradients: 41 points uniformly over a line, mapped onto a diamond.
-	t0 := 2.0*fract(p0*cw) - 1.0
-	t1 := 2.0*fract(p1*cw) - 1.0
-	t2 := 2.0*fract(p2*cw) - 1.0
-
-	h0 := math.Abs(t0) - 0.5
-	h1 := math.Abs(t1) - 0.5
-	h2 := math.Abs(t2) - 0.5
-
-	ox0 := math.Floor(t0 + 0.5)
-	ox1 := math.Floor(t1 + 0.5)
-	ox2 := math.Floor(t2 + 0.5)
-
-	a0 := t0 - ox0
-	a1 := t1 - ox1
-	a2 := t2 - ox2
-
-	// Normalise gradients implicitly by scaling m.
-	m0 *= 1.79284291400159 - 0.85373472095314*(a0*a0+h0*h0)
-	m1 *= 1.79284291400159 - 0.85373472095314*(a1*a1+h1*h1)
-	m2 *= 1.79284291400159 - 0.85373472095314*(a2*a2+h2*h2)
-
-	// Compute final noise value at P.
-	gx := a0*x0x + h0*x0y
-	gy := a1*x12x + h1*x12y
-	gz := a2*x12z + h2*x12w
-
-	return 130.0 * (m0*gx + m1*gy + m2*gz)
+	var res float64
+	if m0 := 0.5 - (x0x*x0x + x0y*x0y); m0 > 0 {
+		m0 *= m0
+		g := grad289[perm289[perm289[iy]+ix]]
+		res += (m0 * m0) * (g.a*x0x + g.h*x0y)
+	}
+	if m1 := 0.5 - (x12x*x12x + x12y*x12y); m1 > 0 {
+		m1 *= m1
+		g := grad289[perm289[perm289[iy+i1y]+ix+i1x]]
+		res += (m1 * m1) * (g.a*x12x + g.h*x12y)
+	}
+	if m2 := 0.5 - (x12z*x12z + x12w*x12w); m2 > 0 {
+		m2 *= m2
+		g := grad289[perm289[perm289[iy+1]+ix+1]]
+		res += (m2 * m2) * (g.a*x12z + g.h*x12w)
+	}
+	return res
 }
 
 // fbm is the shader's fractal Brownian motion: 3 octaves of snoise, each

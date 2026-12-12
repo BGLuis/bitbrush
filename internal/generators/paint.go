@@ -98,26 +98,70 @@ func SplatAA(img *image.RGBA, x, y, a float64, c color.RGBA) {
 	if a > 1 {
 		a = 1
 	}
-	x0 := int(math.Floor(x))
-	y0 := int(math.Floor(y))
-	fx := x - float64(x0)
-	fy := y - float64(y0)
+	x0 := int(x)
+	if float64(x0) > x {
+		x0--
+	}
+	y0 := int(y)
+	if float64(y0) > y {
+		y0--
+	}
 	w := img.Rect.Dx()
 	h := img.Rect.Dy()
-	put := func(px, py int, wt float64) {
-		if px < 0 || py < 0 || px >= w || py >= h || wt <= 0 {
-			return
-		}
-		o := img.PixOffset(px, py)
-		k := a * wt
-		img.Pix[o] = clampU8f(float64(img.Pix[o])*(1-k) + float64(c.R)*k)
-		img.Pix[o+1] = clampU8f(float64(img.Pix[o+1])*(1-k) + float64(c.G)*k)
-		img.Pix[o+2] = clampU8f(float64(img.Pix[o+2])*(1-k) + float64(c.B)*k)
+	if x0+1 < 0 || y0+1 < 0 || x0 >= w || y0 >= h {
+		return
 	}
-	put(x0, y0, (1-fx)*(1-fy))
-	put(x0+1, y0, fx*(1-fy))
-	put(x0, y0+1, (1-fx)*fy)
-	put(x0+1, y0+1, fx*fy)
+	fx := x - float64(x0)
+	fy := y - float64(y0)
+	omx := 1 - fx
+	omy := 1 - fy
+
+	pix := img.Pix
+	stride := img.Stride
+	cr, cg, cb := float64(c.R), float64(c.G), float64(c.B)
+
+	if y0 >= 0 {
+		row := y0 * stride
+		if x0 >= 0 {
+			if k := a * omx * omy; k > 0 {
+				o := row + x0*4
+				ik := 1 - k
+				pix[o] = clampU8f(float64(pix[o])*ik + cr*k)
+				pix[o+1] = clampU8f(float64(pix[o+1])*ik + cg*k)
+				pix[o+2] = clampU8f(float64(pix[o+2])*ik + cb*k)
+			}
+		}
+		if x1 := x0 + 1; x1 < w {
+			if k := a * fx * omy; k > 0 {
+				o := row + x1*4
+				ik := 1 - k
+				pix[o] = clampU8f(float64(pix[o])*ik + cr*k)
+				pix[o+1] = clampU8f(float64(pix[o+1])*ik + cg*k)
+				pix[o+2] = clampU8f(float64(pix[o+2])*ik + cb*k)
+			}
+		}
+	}
+	if y1 := y0 + 1; y1 < h {
+		row := y1 * stride
+		if x0 >= 0 {
+			if k := a * omx * fy; k > 0 {
+				o := row + x0*4
+				ik := 1 - k
+				pix[o] = clampU8f(float64(pix[o])*ik + cr*k)
+				pix[o+1] = clampU8f(float64(pix[o+1])*ik + cg*k)
+				pix[o+2] = clampU8f(float64(pix[o+2])*ik + cb*k)
+			}
+		}
+		if x1 := x0 + 1; x1 < w {
+			if k := a * fx * fy; k > 0 {
+				o := row + x1*4
+				ik := 1 - k
+				pix[o] = clampU8f(float64(pix[o])*ik + cr*k)
+				pix[o+1] = clampU8f(float64(pix[o+1])*ik + cg*k)
+				pix[o+2] = clampU8f(float64(pix[o+2])*ik + cb*k)
+			}
+		}
+	}
 }
 
 // Line draws an anti-aliased line from (x0,y0) to (x1,y1) by splatting
@@ -125,38 +169,54 @@ func SplatAA(img *image.RGBA, x, y, a float64, c color.RGBA) {
 func Line(img *image.RGBA, x0, y0, x1, y1, alpha float64, c color.RGBA) {
 	dx := x1 - x0
 	dy := y1 - y0
-	steps := math.Hypot(dx, dy)
-	n := int(steps) + 1
+	n := int(math.Sqrt(dx*dx+dy*dy)) + 1
+	invN := 1.0 / float64(n)
+	sx := dx * invN
+	sy := dy * invN
+	px, py := x0, y0
 	for i := 0; i <= n; i++ {
-		t := float64(i) / float64(n)
-		SplatAA(img, x0+dx*t, y0+dy*t, alpha, c)
+		SplatAA(img, px, py, alpha, c)
+		px += sx
+		py += sy
 	}
 }
 
-// Accumulator is a float RGB buffer for density plots (strange attractors,
-// fractal flames): hits are summed, then ToImage tone-maps the whole field
-// once at the end.
+type accumCell struct {
+	r, g, b float32
+	n       uint32
+}
+
+// Accumulator is a compact AoS RGB+count buffer for density plots (strange
+// attractors, fractal flames): hits are summed with 1 cache-line touch per
+// random hit (vs 4 separate float64 slices), then ToImage tone-maps once.
 type Accumulator struct {
-	W, H       int
-	R, G, B, N []float64
+	W, H  int
+	cells []accumCell
 }
 
 func NewAccumulator(w, h int) *Accumulator {
-	return &Accumulator{W: w, H: h,
-		R: make([]float64, w*h), G: make([]float64, w*h),
-		B: make([]float64, w*h), N: make([]float64, w*h)}
+	return &Accumulator{W: w, H: h, cells: make([]accumCell, w*h)}
 }
 
 // Add deposits colour (r,g,b in [0,1]) at integer pixel (x,y).
 func (a *Accumulator) Add(x, y int, r, g, b float64) {
-	if x < 0 || y < 0 || x >= a.W || y >= a.H {
+	if uint(x) >= uint(a.W) || uint(y) >= uint(a.H) {
 		return
 	}
-	i := y*a.W + x
-	a.R[i] += r
-	a.G[i] += g
-	a.B[i] += b
-	a.N[i]++
+	c := &a.cells[y*a.W+x]
+	c.r += float32(r)
+	c.g += float32(g)
+	c.b += float32(b)
+	c.n++
+}
+
+// AddHit increments only the hit count at integer pixel (x,y) for monochrome
+// density plots, skipping three RGB float additions per hit.
+func (a *Accumulator) AddHit(x, y int) {
+	if uint(x) >= uint(a.W) || uint(y) >= uint(a.H) {
+		return
+	}
+	a.cells[y*a.W+x].n++
 }
 
 // ToImage tone-maps the accumulator with a log density curve (the standard
@@ -164,40 +224,59 @@ func (a *Accumulator) Add(x, y int, r, g, b float64) {
 // [0,1] blends per-hit colour (1) against a flat ink density (0).
 func (a *Accumulator) ToImage(bg, ink color.RGBA, gamma, vibrancy float64) *image.RGBA {
 	img := NewCanvas(a.W, a.H, bg)
-	maxN := 0.0
-	for _, n := range a.N {
-		if n > maxN {
+	var maxN uint32
+	for i := range a.cells {
+		if n := a.cells[i].n; n > maxN {
 			maxN = n
 		}
 	}
-	if maxN <= 0 {
+	if maxN == 0 {
 		return img
 	}
-	logMax := math.Log(maxN + 1)
+	invLogMax := 1.0 / math.Log(float64(maxN)+1)
 	invGamma := 1.0
 	if gamma > 0 {
 		invGamma = 1.0 / gamma
 	}
-	for i := 0; i < len(a.N); i++ {
-		n := a.N[i]
-		if n <= 0 {
+
+	// Precompute tone-curve values for the most frequent small integer counts.
+	const lutSize = 256
+	var densityLUT [lutSize]float64
+	for n := 1; n < lutSize; n++ {
+		d := math.Log(float64(n)+1) * invLogMax
+		densityLUT[n] = math.Pow(d, invGamma)
+	}
+
+	bgR, bgG, bgB := float64(bg.R), float64(bg.G), float64(bg.B)
+	inkBaseR := (1 - vibrancy) * float64(ink.R)
+	inkBaseG := (1 - vibrancy) * float64(ink.G)
+	inkBaseB := (1 - vibrancy) * float64(ink.B)
+	vib255 := vibrancy * 255.0
+
+	pix := img.Pix
+	for i := range a.cells {
+		c := a.cells[i]
+		if c.n == 0 {
 			continue
 		}
-		d := math.Log(n+1) / logMax // 0..1
-		d = math.Pow(d, invGamma)
-		var cr, cg, cb float64
-		if a.R[i]+a.G[i]+a.B[i] > 0 {
-			cr = a.R[i] / n
-			cg = a.G[i] / n
-			cb = a.B[i] / n
+		var d float64
+		if c.n < lutSize {
+			d = densityLUT[c.n]
+		} else {
+			d = math.Pow(math.Log(float64(c.n)+1)*invLogMax, invGamma)
 		}
-		fr := vibrancy*cr + (1-vibrancy)*float64(ink.R)/255
-		fg := vibrancy*cg + (1-vibrancy)*float64(ink.G)/255
-		fb := vibrancy*cb + (1-vibrancy)*float64(ink.B)/255
+		fr, fg, fb := inkBaseR, inkBaseG, inkBaseB
+		if c.r+c.g+c.b > 0 {
+			invN := vib255 / float64(c.n)
+			fr += float64(c.r) * invN
+			fg += float64(c.g) * invN
+			fb += float64(c.b) * invN
+		}
 		o := i * 4
-		img.Pix[o] = clampU8f(float64(bg.R)*(1-d) + fr*255*d)
-		img.Pix[o+1] = clampU8f(float64(bg.G)*(1-d) + fg*255*d)
-		img.Pix[o+2] = clampU8f(float64(bg.B)*(1-d) + fb*255*d)
+		invD := 1 - d
+		pix[o] = clampU8f(bgR*invD + fr*d)
+		pix[o+1] = clampU8f(bgG*invD + fg*d)
+		pix[o+2] = clampU8f(bgB*invD + fb*d)
 	}
 	return img
 }

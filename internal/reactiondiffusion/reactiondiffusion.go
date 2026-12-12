@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"math"
 	"math/rand"
 
 	"bitbrush/internal/generators"
@@ -203,35 +202,71 @@ func render(raw json.RawMessage, w, h int) (*image.RGBA, error) {
 		}
 	}
 
-	const dA = float32(1.0)
 	const dB = float32(0.5)
-	const dt = float32(1.0)
 	F := float32(p.Feed)
-	K := float32(p.Kill)
+	KF := float32(p.Kill + p.Feed)
+	nMinus1 := N - 1
 
-	// Simulation loop
+	updateCell := func(aU, aC, aD, bU, bC, bD, nA, nB []float32, x, xl, xr int) {
+		a := aC[x]
+		b := bC[x]
+		lapA := (aC[xl]+aC[xr]+aU[x]+aD[x])*0.2 +
+			(aU[xl]+aU[xr]+aD[xl]+aD[xr])*0.05 - a
+		lapB := (bC[xl]+bC[xr]+bU[x]+bD[x])*0.2 +
+			(bU[xl]+bU[xr]+bD[xl]+bD[xr])*0.05 - b
+
+		abb := a * b * b
+		na := a + lapA - abb + F*(1.0-a)
+		nb := b + dB*lapB + abb - KF*b
+
+		if na < 0 {
+			na = 0
+		} else if na > 1 {
+			na = 1
+		}
+		if nb < 0 {
+			nb = 0
+		} else if nb > 1 {
+			nb = 1
+		}
+		nA[x] = na
+		nB[x] = nb
+	}
+
+	// Simulation loop: peel x=0 and x=N-1 so interior cells run with zero % N
+	// divisions and slice bounds checks are hoisted per row.
 	for step := 0; step < steps; step++ {
 		for y := 0; y < N; y++ {
-			yu := ((y - 1 + N) % N) * N
-			yd := ((y + 1) % N) * N
-			yc := y * N
+			yu := y - 1
+			if yu < 0 {
+				yu = nMinus1
+			}
+			yd := y + 1
+			if yd == N {
+				yd = 0
+			}
+			yuOff, ycOff, ydOff := yu*N, y*N, yd*N
+			aU := gridA[yuOff : yuOff+N : yuOff+N]
+			aC := gridA[ycOff : ycOff+N : ycOff+N]
+			aD := gridA[ydOff : ydOff+N : ydOff+N]
+			bU := gridB[yuOff : yuOff+N : yuOff+N]
+			bC := gridB[ycOff : ycOff+N : ycOff+N]
+			bD := gridB[ydOff : ydOff+N : ydOff+N]
+			nA := nextA[ycOff : ycOff+N : ycOff+N]
+			nB := nextB[ycOff : ycOff+N : ycOff+N]
 
-			for x := 0; x < N; x++ {
-				xl := (x - 1 + N) % N
-				xr := (x + 1) % N
-				idx := yc + x
-
-				a := gridA[idx]
-				b := gridB[idx]
-
-				lapA := (gridA[yc+xl]+gridA[yc+xr]+gridA[yu+x]+gridA[yd+x])*0.2 +
-					(gridA[yu+xl]+gridA[yu+xr]+gridA[yd+xl]+gridA[yd+xr])*0.05 - a
-				lapB := (gridB[yc+xl]+gridB[yc+xr]+gridB[yu+x]+gridB[yd+x])*0.2 +
-					(gridB[yu+xl]+gridB[yu+xr]+gridB[yd+xl]+gridB[yd+xr])*0.05 - b
+			updateCell(aU, aC, aD, bU, bC, bD, nA, nB, 0, nMinus1, 1)
+			for x := 1; x < nMinus1; x++ {
+				a := aC[x]
+				b := bC[x]
+				lapA := (aC[x-1]+aC[x+1]+aU[x]+aD[x])*0.2 +
+					(aU[x-1]+aU[x+1]+aD[x-1]+aD[x+1])*0.05 - a
+				lapB := (bC[x-1]+bC[x+1]+bU[x]+bD[x])*0.2 +
+					(bU[x-1]+bU[x+1]+bD[x-1]+bD[x+1])*0.05 - b
 
 				abb := a * b * b
-				na := a + (dA*lapA-abb+F*(1.0-a))*dt
-				nb := b + (dB*lapB+abb-(K+F)*b)*dt
+				na := a + lapA - abb + F*(1.0-a)
+				nb := b + dB*lapB + abb - KF*b
 
 				if na < 0 {
 					na = 0
@@ -243,10 +278,10 @@ func render(raw json.RawMessage, w, h int) (*image.RGBA, error) {
 				} else if nb > 1 {
 					nb = 1
 				}
-
-				nextA[idx] = na
-				nextB[idx] = nb
+				nA[x] = na
+				nB[x] = nb
 			}
+			updateCell(aU, aC, aD, bU, bC, bD, nA, nB, nMinus1, nMinus1-1, 0)
 		}
 
 		// Swap buffers
@@ -254,47 +289,65 @@ func render(raw json.RawMessage, w, h int) (*image.RGBA, error) {
 		gridB, nextB = nextB, gridB
 	}
 
-	// Render to output canvas with bilinear interpolation
+	// Precompute 1024-entry palette LUT once instead of sampling stops per pixel.
 	stops := paletteStops(p.Palette)
-	img := generators.NewCanvas(w, h, color.RGBA{0, 0, 0, 255})
+	const palLUTN = 1024
+	var palLUT [palLUTN + 1]color.RGBA
+	for i := 0; i <= palLUTN; i++ {
+		palLUT[i] = samplePalette(stops, float64(i)/palLUTN)
+	}
+
+	// Render to output canvas with bilinear interpolation (every pixel written,
+	// so skip the blank pre-fill in NewCanvas).
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	pix := img.Pix
 	stride := img.Stride
 
 	scaleX := float64(N-1) / float64(w)
 	scaleY := float64(N-1) / float64(h)
+	const invRange = 1.0 / 0.45
+	w4 := w * 4
 
 	for py := 0; py < h; py++ {
 		gy := float64(py) * scaleY
 		iy := int(gy)
 		fy := gy - float64(iy)
 		iy1 := min(N-1, iy+1)
-
-		rowOff := py * stride
+		row0 := gridB[iy*N : iy*N+N : iy*N+N]
+		row1 := gridB[iy1*N : iy1*N+N : iy1*N+N]
+		drow := pix[py*stride : py*stride+w4 : py*stride+w4]
 
 		for px := 0; px < w; px++ {
 			gx := float64(px) * scaleX
 			ix := int(gx)
 			fx := gx - float64(ix)
-			ix1 := min(N-1, ix+1)
+			ix1 := ix + 1
+			if ix1 > nMinus1 {
+				ix1 = nMinus1
+			}
 
-			b00 := float64(gridB[iy*N+ix])
-			b10 := float64(gridB[iy*N+ix1])
-			b01 := float64(gridB[iy1*N+ix])
-			b11 := float64(gridB[iy1*N+ix1])
+			b00 := float64(row0[ix])
+			b10 := float64(row0[ix1])
+			b01 := float64(row1[ix])
+			b11 := float64(row1[ix1])
 
-			bVal := (b00*(1-fx)+b10*fx)*(1-fy) + (b01*(1-fx)+b11*fx)*fy
-			// Normalize contrast
-			bVal = math.Min(1.0, math.Max(0.0, (bVal-0.15)/0.45))
+			bVal := (b00+(b10-b00)*fx)*(1-fy) + (b01+(b11-b01)*fx)*fy
+			bVal = (bVal - 0.15) * invRange
+			if bVal < 0 {
+				bVal = 0
+			} else if bVal > 1 {
+				bVal = 1
+			}
 			if p.Invert {
 				bVal = 1.0 - bVal
 			}
 
-			col := samplePalette(stops, bVal)
-			off := rowOff + px*4
-			pix[off] = col.R
-			pix[off+1] = col.G
-			pix[off+2] = col.B
-			pix[off+3] = 255
+			col := palLUT[int(bVal*palLUTN+0.5)]
+			off := px * 4
+			drow[off] = col.R
+			drow[off+1] = col.G
+			drow[off+2] = col.B
+			drow[off+3] = 255
 		}
 	}
 

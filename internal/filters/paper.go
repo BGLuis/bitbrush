@@ -3,7 +3,6 @@ package filters
 import (
 	"image"
 	"image/color"
-	"math"
 )
 
 // Paper re-prints src onto a sheet of textured, optionally aged paper: the
@@ -44,54 +43,97 @@ func Paper(src *image.RGBA, p Params) (*image.RGBA, error) {
 	}
 
 	pr, pg, pb := float64(paper.R)/255, float64(paper.G)/255, float64(paper.B)/255
-	invDiag := 1 / math.Hypot(0.5, 0.5)
 	fade := age * 0.08
+	oneMinusFade := 1 - fade
+	fadeR, fadeG, fadeB := fade*pr, fade*pg, fade*pb
+	prF, pgF, pbF := pr*oneMinusFade, pg*oneMinusFade, pb*oneMinusFade
+	inv255 := 1.0 / 255.0
+	invW := 1.0 / float64(w)
+	invH := 1.0 / float64(h)
+
+	motScale := 0.60 * mottle
+	grnScale := 0.24 * grain
+	fibScale := 0.30 * fibers
+	speckDrop := 0.45 * grain
+
+	stepMot := 1.0 / (90 * scale)
+	stepGrn := 1.0 / 1.7
+	stepFibX := 1.0 / (2.5 * scale)
+	stepFibY := 1.0 / (70 * scale)
+	const motNorm = 1.0 / (1.0 + 0.5 + 0.25 + 0.125)
+	w4 := w * 4
 
 	for y := 0; y < h; y++ {
 		si := src.PixOffset(b.Min.X, b.Min.Y+y)
-		di := dst.PixOffset(0, y)
+		srow := src.Pix[si : si+w4 : si+w4]
+		di := y * dst.Stride
+		drow := dst.Pix[di : di+w4 : di+w4]
 		fy := float64(y)
+		ndy := (fy+0.5)*invH - 0.5
+		ndy2 := ndy * ndy
+
+		var mot0, mot1, mot2, mot3 rowValueNoise
+		if mottle > 0 {
+			ym := fy * stepMot
+			mot0 = newRowValueNoise(ym, stepMot, seed)
+			mot1 = newRowValueNoise(ym*2, stepMot*2, seed+101)
+			mot2 = newRowValueNoise(ym*4, stepMot*4, seed+202)
+			mot3 = newRowValueNoise(ym*8, stepMot*8, seed+303)
+		}
+		var grnRow rowValueNoise
+		if grain > 0 {
+			grnRow = newRowValueNoise(fy*stepGrn, stepGrn, seed+7)
+		}
+		var fibRow rowValueNoise
+		if fibers > 0 {
+			fibRow = newRowValueNoise(fy*stepFibY, stepFibX, seed+13)
+		}
+
 		for x := 0; x < w; x++ {
-			r, g, bl := float64(src.Pix[si]), float64(src.Pix[si+1]), float64(src.Pix[si+2])
-			fx := float64(x)
+			o := x * 4
+			r, g, bl := float64(srow[o]), float64(srow[o+1]), float64(srow[o+2])
 
 			// Sepia toning, mixed in by `age`.
 			sr := 0.393*r + 0.769*g + 0.189*bl
 			sg := 0.349*r + 0.686*g + 0.168*bl
 			sb := 0.272*r + 0.534*g + 0.131*bl
-			cr := clamp01((r + age*(sr-r)) / 255)
-			cg := clamp01((g + age*(sg-g)) / 255)
-			cb := clamp01((bl + age*(sb-bl)) / 255)
+			cr := clamp01((r + age*(sr-r)) * inv255)
+			cg := clamp01((g + age*(sg-g)) * inv255)
+			cb := clamp01((bl + age*(sb-bl)) * inv255)
 
 			// Paper texture multiplier.
-			mot := fractalNoise(fx/(90*scale), fy/(90*scale), 4, seed)
-			grn := valueNoise2D(fx/1.7, fy/1.7, seed+7)
-			fib := valueNoise2D(fx/(2.5*scale), fy/(70*scale), seed+13)
 			tex := 1.0
-			tex += 0.30 * mottle * (mot - 0.5) * 2
-			tex += 0.12 * grain * (grn - 0.5) * 2
-			tex += 0.15 * fibers * (fib - 0.5) * 2
-			if hashNoise(x, y, seed+99) > 0.9975 {
-				tex -= 0.45 * grain
+			if mottle > 0 {
+				mot := (mot0.at(x) + 0.5*mot1.at(x) + 0.25*mot2.at(x) + 0.125*mot3.at(x)) * motNorm
+				tex += motScale * (mot - 0.5)
+			}
+			if grain > 0 {
+				tex += grnScale * (grnRow.at(x) - 0.5)
+				if hashNoise(x, y, seed+99) > 0.9975 {
+					tex -= speckDrop
+				}
+			}
+			if fibers > 0 {
+				tex += fibScale * (fibRow.at(x) - 0.5)
 			}
 			tex = clampF(tex, 0.25, 1.15)
 
-			// Radial vignette.
-			ndx := (fx+0.5)/float64(w) - 0.5
-			ndy := (fy+0.5)/float64(h) - 0.5
-			d := math.Hypot(ndx, ndy) * invDiag
-			k := tex * (1 - vignette*clampF(d*d*1.15-0.12, 0, 1))
+			// Radial vignette: (Hypot(ndx,ndy)/Hypot(0.5,0.5))^2 == 2*(ndx^2+ndy^2).
+			k := tex
+			if vignette > 0 {
+				ndx := (float64(x)+0.5)*invW - 0.5
+				d2 := 2 * (ndx*ndx + ndy2)
+				k = tex * (1 - vignette*clampF(d2*1.15-0.12, 0, 1))
+			}
 
-			or := cr*pr*k*(1-fade) + fade*pr
-			og := cg*pg*k*(1-fade) + fade*pg
-			ob := cb*pb*k*(1-fade) + fade*pb
+			or := cr*prF*k + fadeR
+			og := cg*pgF*k + fadeG
+			ob := cb*pbF*k + fadeB
 
-			dst.Pix[di] = clampU8(or * 255)
-			dst.Pix[di+1] = clampU8(og * 255)
-			dst.Pix[di+2] = clampU8(ob * 255)
-			dst.Pix[di+3] = src.Pix[si+3]
-			si += 4
-			di += 4
+			drow[o] = clampU8(or * 255)
+			drow[o+1] = clampU8(og * 255)
+			drow[o+2] = clampU8(ob * 255)
+			drow[o+3] = srow[o+3]
 		}
 	}
 	return dst, nil

@@ -65,21 +65,33 @@ func render(raw json.RawMessage, w, h int) (*image.RGBA, error) {
 		applyGrain(img, p.Seed, p.Grain)
 	}
 
-	// Field heading at a point.
+	// Field unit heading (vx, vy) at a point.
 	const f = 0.0022
+	const f2 = f * 2.3
 	t := p.Time * 0.15
-	angleAt := func(x, y float64) float64 {
+	tx1, ty1 := t*0.5, t*0.3
+	tx2, ty2 := 31.7-t*0.4, -12.1+t*0.2
+	angScale := math.Pi * p.Turbulence
+	dirAt := func(x, y float64) (float64, float64) {
 		if p.Curl {
 			const e = 1.0
 			phi := func(px, py float64) float64 {
-				return noise.noise2(px*f+t*0.5, py*f+t*0.3)*0.7 + noise.noise2(px*f*2.3+31.7-t*0.4, py*f*2.3-12.1+t*0.2)*0.3
+				return noise.noise2(px*f+tx1, py*f+ty1)*0.7 + noise.noise2(px*f2+tx2, py*f2+ty2)*0.3
 			}
 			dx := phi(x+e, y) - phi(x-e, y)
 			dy := phi(x, y+e) - phi(x, y-e)
-			return math.Atan2(-dx, dy) // curl: rotate the gradient 90 degrees
+			// Curl rotates gradient 90 degrees: (dy, -dx), normalised directly
+			// without Atan2 -> Cos/Sin.
+			l := math.Sqrt(dx*dx + dy*dy)
+			if l == 0 {
+				return 1, 0
+			}
+			inv := 1.0 / l
+			return dy * inv, -dx * inv
 		}
-		n := noise.noise2(x*f+t*0.5, y*f+t*0.3)*0.7 + noise.noise2(x*f*2.3+31.7-t*0.4, y*f*2.3-12.1+t*0.2)*0.3
-		return n * math.Pi * p.Turbulence
+		n := noise.noise2(x*f+tx1, y*f+ty1)*0.7 + noise.noise2(x*f2+tx2, y*f2+ty2)*0.3
+		s, c := math.Sincos(n * angScale)
+		return c, s
 	}
 
 	area := float64(w*h) / (1280 * 800) * p.Density
@@ -91,6 +103,7 @@ func render(raw json.RawMessage, w, h int) (*image.RGBA, error) {
 
 	fw, fh := float64(w), float64(h)
 	for _, L := range layers {
+		invSteps := 1.0 / float64(L.steps)
 		for s := 0; s < L.count; s++ {
 			x := rng.Float64() * fw
 			y := rng.Float64() * fh
@@ -98,16 +111,16 @@ func render(raw json.RawMessage, w, h int) (*image.RGBA, error) {
 			alpha := L.aLo + rng.Float64()*(L.aHi-L.aLo)
 			col := pal.tone(rng, L.useWash)
 			for k := 0; k < L.steps; k++ {
-				t := float64(k) / float64(L.steps)
-				ang := angleAt(x, y)
-				nx := x + math.Cos(ang)*L.step
-				ny := y + math.Sin(ang)*L.step
+				tk := float64(k) * invSteps
+				vx, vy := dirAt(x, y)
+				nx := x + vx*L.step
+				ny := y + vy*L.step
 				if nx < -20 || ny < -20 || nx > fw+20 || ny > fh+20 {
 					break
 				}
-				if rng.Float64() >= L.dry*(0.3+t) { // not a dry-bristle gap
-					wd := width * (1 - t*0.85) * (0.85 + rng.Float64()*0.3)
-					thickStroke(img, x, y, nx, ny, wd, alpha*(1-t*0.55), col)
+				if rng.Float64() >= L.dry*(0.3+tk) { // not a dry-bristle gap
+					wd := width * (1 - tk*0.85) * (0.85 + rng.Float64()*0.3)
+					thickStrokeDir(img, x, y, nx, ny, -vy, vx, wd, alpha*(1-tk*0.55), col)
 				} else {
 					rng.Float64() // keep the RNG draw count identical to the non-gap branch
 				}
@@ -118,15 +131,11 @@ func render(raw json.RawMessage, w, h int) (*image.RGBA, error) {
 	return img, nil
 }
 
-func thickStroke(img *image.RGBA, x0, y0, x1, y1, width, alpha float64, c color.RGBA) {
-	dx, dy := x1-x0, y1-y0
-	l := math.Hypot(dx, dy)
-	if l == 0 {
-		generators.SplatAA(img, x0, y0, alpha, c)
-		return
+func thickStrokeDir(img *image.RGBA, x0, y0, x1, y1, nx, ny, width, alpha float64, c color.RGBA) {
+	hw := width * 0.5
+	if hw < 0.5 {
+		hw = 0.5
 	}
-	nx, ny := -dy/l, dx/l
-	hw := math.Max(0.5, width*0.5)
 	for off := -hw; off <= hw; off += 0.85 {
 		generators.Line(img, x0+nx*off, y0+ny*off, x1+nx*off, y1+ny*off, alpha, c)
 	}

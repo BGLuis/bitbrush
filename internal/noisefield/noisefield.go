@@ -100,6 +100,11 @@ type Params struct {
 	Time       float64 // animation clock in seconds; 0 == static frame
 }
 
+type preppedSpot struct {
+	x, y    float64
+	r, g, b float64
+}
+
 // Render draws the field into a new opaque RGBA of size w x h with origin
 // (0, 0). w or h <= 0 yields an empty image.
 func Render(p Params, w, h int) *image.RGBA {
@@ -109,36 +114,239 @@ func Render(p Params, w, h int) *image.RGBA {
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 
 	lin := linearizeStops(p.Stops)
-	spots := prepSpots(&p)
+	rawSpots := prepSpots(&p)
+
+	fw, fh := float64(w), float64(h)
+	invW, invH := 1.0/fw, 1.0/fh
+	minDim := math.Min(fw, fh)
+	aspect := fw * invH
+	halfAspect := aspect * 0.5
+
+	spots := make([]preppedSpot, len(rawSpots))
+	const inv255 = 1.0 / 255.0
+	for i, s := range rawSpots {
+		spots[i] = preppedSpot{
+			x: s.X * aspect,
+			y: s.Y,
+			r: float64(s.Color.R) * inv255,
+			g: float64(s.Color.G) * inv255,
+			b: float64(s.Color.B) * inv255,
+		}
+	}
 
 	uAngle := p.AngleDeg * math.Pi / 180.0
-	dirX := math.Sin(uAngle)
-	dirY := -math.Cos(uAngle)
+	sinA, cosA := math.Sincos(uAngle)
+	dirX := sinA
+	dirY := -cosA
 
-	// u_freq = 3.2 + (0.7 - 3.2) * (Scale/100)
 	uFreq := 3.2 + (0.7-3.2)*(p.Scale/100.0)
-
-	// u_warp = (Distortion/100) * per-field factor
 	warpFactor := 0.6
+	pw, eps := 2.0, 0.002
 	switch p.Field {
-	case FieldFlow:
-		warpFactor = 1.1
 	case FieldMesh:
 		warpFactor = 0.35
+		pw, eps = 2.4, 0.006
+	case FieldFreeform:
+		pw, eps = 3.6, 0.002
+	case FieldFlow:
+		warpFactor = 1.1
+		pw, eps = 2.0, 0.012
 	}
 	uWarp := (p.Distortion / 100.0) * warpFactor
+	uWarpFlow := uWarp * 0.55
 
 	uSeed := seedReduce(p.Seed)
 	t := p.Time
+	dirTX := dirX * t * 0.03
+	dirTY := dirY * t * 0.03
+	freq075 := uFreq * 0.75
+	freq115 := uFreq * 1.15
+	freq08 := uFreq * 0.8
+	nSeedOff := uSeed*0.37 + t*0.02
+	t05 := t * 0.05
+	t04 := t * 0.04
+	t03 := t * 0.03
+	t02 := t * 0.02
+
+	// Geometric field invariants.
+	invLinearLn := 0.5 / (math.Abs(dirX)*fw*0.5 + math.Abs(dirY)*fh*0.5)
+	invRadialMax := 1.0 / (math.Hypot(fw, fh) * 0.5)
+	const invTwoPi = 1.0 / (2.0 * math.Pi)
+	invHalfW := 1.0 / (fw * 0.5)
+	invHalfH := 1.0 / (fh * 0.5)
+
+	// Texture pre-warp and post-pass invariants.
+	waveAmp := math.Max(6.0, minDim*0.016) * invW
+	waveFreq := 2.0 * math.Pi / math.Max(180.0*invH, 0.34)
+	wrinkleAmp := math.Max(4.0, minDim*0.011) * invW
+	wrinkleFreq := 2.0 * math.Pi / math.Max(140.0*invH, 0.28)
+	wrinkleSt := math.Max(54.0, fw/14.0)
+
+	isGeo := p.Field <= FieldDiamond
+	isFlow := p.Field == FieldFlow
+	needsStyleN := p.Style != StylePastel && p.Style != StyleDuotone
+	w4 := w * 4
 
 	for y := 0; y < h; y++ {
+		uvy := (float64(y) + 0.5) * invH
+		pY := 1.0 - uvy
+		pxY := (pY - 0.5) * fh
+		fcy := fh - 0.5 - float64(y)
+
+		var preWarpX float64
+		switch p.Texture {
+		case TextureWave:
+			preWarpX = math.Sin(pY*waveFreq)*waveAmp + math.Sin(pY*waveFreq*0.46)*waveAmp*0.45
+		case TextureWrinkle:
+			preWarpX = math.Sin(pY*wrinkleFreq)*wrinkleAmp + math.Sin(pY*wrinkleFreq*1.9)*wrinkleAmp*0.35
+		}
+		var wrinkleRowOff float64
+		if p.Texture == TextureWrinkle {
+			wrinkleRowOff = (fh-fcy)*0.85 + math.Sin(fcy*0.02)*7.0
+		}
+		var paperRowDelta float64
+		if p.Texture == TexturePaper {
+			row := modx(math.Floor(fcy), 4.0)
+			if row < 0.5 {
+				paperRowDelta = 0.016
+			} else if math.Abs(row-2.0) < 0.5 {
+				paperRowDelta = -0.012
+			}
+		}
+
+		npY := (pY+dirTY)*freq075 + uSeed
+		sYTerm := (pY - 0.5) * dirY
+		nYTerm := pY*freq08 + nSeedOff
+		rowOff := y * img.Stride
+		drow := img.Pix[rowOff : rowOff+w4 : rowOff+w4]
+
 		for x := 0; x < w; x++ {
-			c := renderPixel(&p, lin, spots, x, y, w, h, dirX, dirY, uFreq, uWarp, uSeed, uAngle, t)
-			o := img.PixOffset(x, y)
-			img.Pix[o+0] = uint8(c.x*255.0 + 0.5)
-			img.Pix[o+1] = uint8(c.y*255.0 + 0.5)
-			img.Pix[o+2] = uint8(c.z*255.0 + 0.5)
-			img.Pix[o+3] = 255
+			pX := (float64(x)+0.5)*invW + preWarpX
+			var col vec3
+
+			if isGeo {
+				pxX := (pX - 0.5) * fw
+				var tt float64
+				switch p.Field {
+				case FieldLinear, FieldReflected:
+					tt = (pxX*dirX+pxY*dirY)*invLinearLn + 0.5
+				case FieldRadial:
+					tt = math.Sqrt(pxX*pxX+pxY*pxY) * invRadialMax
+				case FieldConic:
+					a := math.Atan2(pxX, -pxY)
+					tt = fract((a - uAngle) * invTwoPi)
+				case FieldDiamond:
+					tt = (math.Abs(pxX)*invHalfW + math.Abs(pxY)*invHalfH) * 0.5
+				}
+				col = paletteSRGB(lin, clampf(tt, 0.0, 1.0))
+			} else {
+				paX := pX * aspect
+				qX, qY := paX, pY
+
+				npX := (qX+dirTX)*freq075 + uSeed
+				w1x := fbm(npX+t05, npY+t05)
+				w1y := fbm(npX+5.2-t04, npY+1.3-t04)
+				qX += (w1x - 0.5) * uWarp
+				qY += (w1y - 0.5) * uWarp
+
+				if isFlow {
+					w2x := fbm(qX*freq115+3.1+t03, qY*freq115+3.1+t03)
+					w2y := fbm(qX*freq115+7.7-t02, qY*freq115+7.7-t02)
+					qX += (w2x - 0.5) * uWarpFlow
+					qY += (w2y - 0.5) * uWarpFlow
+				}
+
+				var accX, accY, accZ, ws float64
+				if isFlow {
+					// pw == 2.0: d^2 == dx*dx + dy*dy (zero Sqrt, zero Pow).
+					for i := range spots {
+						sp := spots[i]
+						dx := qX - sp.x
+						dy := qY - sp.y
+						wgt := 1.0 / (dx*dx + dy*dy + eps)
+						accX += sp.r * wgt
+						accY += sp.g * wgt
+						accZ += sp.b * wgt
+						ws += wgt
+					}
+				} else {
+					halfPw := pw * 0.5
+					for i := range spots {
+						sp := spots[i]
+						dx := qX - sp.x
+						dy := qY - sp.y
+						wgt := 1.0 / (math.Pow(dx*dx+dy*dy, halfPw) + eps)
+						accX += sp.r * wgt
+						accY += sp.g * wgt
+						accZ += sp.b * wgt
+						ws += wgt
+					}
+				}
+				inv := 1.0 / math.Max(ws, 1e-6)
+				col = vec3{accX * inv, accY * inv, accZ * inv}
+
+				if needsStyleN {
+					n := fbm(paX*freq08+nSeedOff, nYTerm)
+					s := (paX-halfAspect)*dirX + sYTerm
+
+					switch p.Style {
+					case StyleMetallic:
+						band := math.Sin((s*1.6 + n*0.6) * math.Pi)
+						col = col.mulf(0.88 + 0.12*band)
+						if band > 0 {
+							col = col.addf(band * band * band * 0.12)
+						}
+					case StyleChrome:
+						col = mixv(grey(lum(col)), col, 0.6)
+						band := math.Sin((s*1.8 + n*0.8) * math.Pi)
+						col = col.mulf(0.76 + 0.24*band)
+						if band > 0 {
+							b2 := band * band
+							col = col.addf(b2 * b2 * 0.26)
+						}
+					case StyleIridescent:
+						col = hueShift(col, (n-0.5)*2.2)
+					case StyleHolographic:
+						rb := hsv2rgb(fract(s*1.4+n*0.7+t02), 0.55, 1.0)
+						col = mixv(col, rb, 0.4).addf(0.06)
+					case StyleNeon:
+						col = mixv(grey(lum(col)), col, 1.4)
+						col = vec3{(col.x-0.5)*1.15 + 0.5, (col.y-0.5)*1.15 + 0.5, (col.z-0.5)*1.15 + 0.5}
+						col = col.add(col.mulf(n * n * n * 0.25))
+					case StyleRainbow:
+						rb := hsv2rgb(fract(n*1.5+s*0.8), 0.75, 1.0)
+						col = mixv(col, rb, 0.65)
+					}
+				} else if p.Style == StylePastel {
+					col = mixv(col, grey(1.0), 0.42)
+				}
+			}
+
+			// Texture post-pass.
+			if p.Texture != TextureSmooth {
+				fcx := float64(x) + 0.5
+				switch p.Texture {
+				case TextureGrain:
+					col = col.addf((hash(fcx, fcy) - 0.5) * 0.086)
+				case TextureFrosted:
+					col = mixv(col, grey(1.0), 0.22).addf((hash(fcx, fcy) - 0.5) * 0.039)
+				case TextureWave:
+					col = mixv(col, grey(1.0), 0.10)
+				case TextureWrinkle:
+					m := modx(fcx+wrinkleRowOff, wrinkleSt)
+					lt := 1.0 - smoothstep(0.0, 1.4, math.Abs(m-0.7))
+					dk := 1.0 - smoothstep(0.0, 1.2, math.Abs(m-3.5))
+					col = col.addf(lt*0.06 - dk*0.045)
+				case TexturePaper:
+					col = col.addf((hash(fcx, fcy)-0.5)*0.047 + paperRowDelta)
+				}
+			}
+
+			o := x * 4
+			drow[o] = uint8(clampf(col.x, 0.0, 1.0)*255.0 + 0.5)
+			drow[o+1] = uint8(clampf(col.y, 0.0, 1.0)*255.0 + 0.5)
+			drow[o+2] = uint8(clampf(col.z, 0.0, 1.0)*255.0 + 0.5)
+			drow[o+3] = 255
 		}
 	}
 	return img
@@ -169,165 +377,4 @@ func prepSpots(p *Params) []Spot {
 		sp = sp[:8]
 	}
 	return sp
-}
-
-// renderPixel evaluates the fragment shader for one pixel and returns the
-// final colour clamped to [0,1].
-func renderPixel(p *Params, lin []linRGB, spots []Spot, x, y, w, h int,
-	dirX, dirY, uFreq, uWarp, uSeed, uAngle, t float64) vec3 {
-
-	fw, fh := float64(w), float64(h)
-	minDim := math.Min(fw, fh)
-
-	uvx := (float64(x) + 0.5) / fw
-	uvy := (float64(y) + 0.5) / fh
-	pX := uvx
-	pY := 1.0 - uvy
-
-	// Texture pre-warp on p.x, applied before the field is evaluated.
-	switch p.Texture {
-	case TextureWave:
-		amp := math.Max(6.0, minDim*0.016) / fw
-		f := 2.0 * math.Pi / math.Max(180.0/fh, 0.34)
-		pX += math.Sin(pY*f)*amp + math.Sin(pY*f*0.46)*amp*0.45
-	case TextureWrinkle:
-		amp := math.Max(4.0, minDim*0.011) / fw
-		f := 2.0 * math.Pi / math.Max(140.0/fh, 0.28)
-		pX += math.Sin(pY*f)*amp + math.Sin(pY*f*1.9)*amp*0.35
-	}
-
-	pxX := (pX - 0.5) * fw
-	pxY := (pY - 0.5) * fh
-
-	var col vec3
-
-	if p.Field <= FieldDiamond {
-		// Geometric fields: a scalar ramp coordinate through palette().
-		var tt float64
-		switch p.Field {
-		case FieldLinear, FieldReflected:
-			// The reference shader treats Reflected identically to Linear
-			// here; kept faithful rather than "fixed".
-			ln := math.Abs(dirX)*fw*0.5 + math.Abs(dirY)*fh*0.5
-			tt = (pxX*dirX+pxY*dirY)/ln*0.5 + 0.5
-		case FieldRadial:
-			tt = math.Hypot(pxX, pxY) / (math.Hypot(fw, fh) * 0.5)
-		case FieldConic:
-			a := math.Atan2(pxX, -pxY)
-			tt = fract((a - uAngle) / (2.0 * math.Pi))
-		case FieldDiamond:
-			tt = (math.Abs(pxX)/(fw*0.5) + math.Abs(pxY)/(fh*0.5)) * 0.5
-		}
-		col = paletteSRGB(lin, clampf(tt, 0.0, 1.0))
-	} else {
-		// Organic fields: noise-warped inverse-distance blend of spots.
-		aspect := fw / fh
-		paX := pX * aspect
-		paY := pY
-		qX, qY := paX, paY
-
-		npX := (qX+dirX*t*0.03)*uFreq*0.75 + uSeed
-		npY := (qY+dirY*t*0.03)*uFreq*0.75 + uSeed
-
-		w1x := fbm(npX+t*0.05, npY+t*0.05)
-		w1y := fbm(npX+5.2-t*0.04, npY+1.3-t*0.04)
-		qX += (w1x - 0.5) * uWarp
-		qY += (w1y - 0.5) * uWarp
-
-		if p.Field == FieldFlow {
-			w2x := fbm(qX*uFreq*1.15+3.1+t*0.03, qY*uFreq*1.15+3.1+t*0.03)
-			w2y := fbm(qX*uFreq*1.15+7.7-t*0.02, qY*uFreq*1.15+7.7-t*0.02)
-			qX += (w2x - 0.5) * uWarp * 0.55
-			qY += (w2y - 0.5) * uWarp * 0.55
-		}
-
-		pw, eps := 2.0, 0.002
-		switch p.Field {
-		case FieldMesh:
-			pw, eps = 2.4, 0.006
-		case FieldFreeform:
-			pw, eps = 3.6, 0.002
-		case FieldFlow:
-			pw, eps = 2.0, 0.012
-		}
-
-		var accX, accY, accZ, ws float64
-		for i := 0; i < len(spots); i++ {
-			s := spots[i]
-			sx := s.X * aspect
-			sy := s.Y
-			d := math.Hypot(qX-sx, qY-sy)
-			wgt := 1.0 / (math.Pow(d, pw) + eps)
-			accX += float64(s.Color.R) / 255.0 * wgt
-			accY += float64(s.Color.G) / 255.0 * wgt
-			accZ += float64(s.Color.B) / 255.0 * wgt
-			ws += wgt
-		}
-		inv := 1.0 / math.Max(ws, 1e-6)
-		col = vec3{accX * inv, accY * inv, accZ * inv}
-
-		n := fbm(paX*uFreq*0.8+uSeed*0.37+t*0.02, paY*uFreq*0.8+uSeed*0.37+t*0.02)
-		s := (paX-aspect*0.5)*dirX + (paY-0.5)*dirY
-
-		switch p.Style {
-		case StyleMetallic:
-			band := math.Sin((s*1.6 + n*0.6) * math.Pi)
-			col = col.mulf(0.88 + 0.12*band)
-			col = col.addf(math.Pow(math.Max(band, 0.0), 3.0) * 0.12)
-		case StyleChrome:
-			col = mixv(grey(lum(col)), col, 0.6)
-			band := math.Sin((s*1.8 + n*0.8) * math.Pi)
-			col = col.mulf(0.76 + 0.24*band)
-			col = col.addf(math.Pow(math.Max(band, 0.0), 4.0) * 0.26)
-		case StyleIridescent:
-			col = hueShift(col, (n-0.5)*2.2)
-		case StyleHolographic:
-			rb := hsv2rgb(fract(s*1.4+n*0.7+t*0.02), 0.55, 1.0)
-			col = mixv(col, rb, 0.4).addf(0.06)
-		case StyleNeon:
-			col = mixv(grey(lum(col)), col, 1.4)
-			col = vec3{(col.x-0.5)*1.15 + 0.5, (col.y-0.5)*1.15 + 0.5, (col.z-0.5)*1.15 + 0.5}
-			col = col.add(col.mulf(math.Pow(n, 3.0) * 0.25))
-		case StylePastel:
-			col = mixv(col, grey(1.0), 0.42)
-		case StyleDuotone:
-			// Passthrough: the shader has no u_genre==6 branch.
-		case StyleRainbow:
-			rb := hsv2rgb(fract(n*1.5+s*0.8), 0.75, 1.0)
-			col = mixv(col, rb, 0.65)
-		}
-	}
-
-	// Texture post-pass. fragCoord is GL's bottom-left gl_FragCoord.
-	fcx := float64(x) + 0.5
-	fcy := fh - 0.5 - float64(y)
-	switch p.Texture {
-	case TextureGrain:
-		col = col.addf((hash(fcx, fcy) - 0.5) * 0.086)
-	case TextureFrosted:
-		col = mixv(col, grey(1.0), 0.22).addf((hash(fcx, fcy) - 0.5) * 0.039)
-	case TextureWave:
-		col = mixv(col, grey(1.0), 0.10)
-	case TextureWrinkle:
-		st := math.Max(54.0, fw/14.0)
-		u := fcx + (fh-fcy)*0.85 + math.Sin(fcy*0.02)*7.0
-		m := modx(u, st)
-		lt := 1.0 - smoothstep(0.0, 1.4, math.Abs(m-0.7))
-		dk := 1.0 - smoothstep(0.0, 1.2, math.Abs(m-3.5))
-		col = col.addf(lt*0.06 - dk*0.045)
-	case TexturePaper:
-		col = col.addf((hash(fcx, fcy) - 0.5) * 0.047)
-		row := modx(math.Floor(fcy), 4.0)
-		if row < 0.5 {
-			col = col.addf(0.016)
-		} else if math.Abs(row-2.0) < 0.5 {
-			col = col.addf(-0.012)
-		}
-	}
-
-	return vec3{
-		clampf(col.x, 0.0, 1.0),
-		clampf(col.y, 0.0, 1.0),
-		clampf(col.z, 0.0, 1.0),
-	}
 }

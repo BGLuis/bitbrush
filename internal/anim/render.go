@@ -25,14 +25,26 @@ func RenderFrames(src *image.RGBA, effectName string, kfs []Keyframe, opt Option
 	base := downscale(src, opt.MaxDimension)
 	n := opt.frameCount()
 
-	frames := make([]*image.RGBA, 0, n)
-	for i := 0; i < n; i++ {
+	frames := make([]*image.RGBA, n)
+	// PingPong is symmetric: phaseAt(i, n, true) == phaseAt(n-1-i, n, true),
+	// so only render the first half and mirror the pointer for the return leg.
+	renderCount := n
+	if opt.PingPong && n > 1 {
+		renderCount = (n + 1) / 2
+	}
+	for i := 0; i < renderCount; i++ {
 		params := forFilter(Interpolate(kfs, i, n, opt.PingPong))
 		frame, err := filters.Apply(effectName, base, params)
 		if err != nil {
 			return nil, err
 		}
-		frames = append(frames, frame)
+		frames[i] = frame
+		if opt.PingPong {
+			mirror := n - 1 - i
+			if mirror != i {
+				frames[mirror] = frame
+			}
+		}
 	}
 	return frames, nil
 }

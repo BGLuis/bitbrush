@@ -51,15 +51,16 @@ func medianCutPixels(pixels []RGB, n int) []RGB {
 		return nil
 	}
 
-	boxes := []box{{pixels: pixels}}
+	boxes := make([]box, 1, n)
+	boxes[0] = makeBox(pixels)
 	for len(boxes) < n {
 		target, span := -1, 0
 		for i := range boxes {
 			if len(boxes[i].pixels) < 2 {
 				continue
 			}
-			if _, s := boxes[i].widestAxis(); s > span {
-				target, span = i, s
+			if boxes[i].span > span {
+				target, span = i, boxes[i].span
 			}
 		}
 		if target < 0 {
@@ -121,7 +122,7 @@ type Mapper struct {
 	space Space
 	labs  []colorspace.OKLab
 	shift uint
-	lut   []int32 // 0 = unset; stored value is (index + 1)
+	lut   []uint16 // 0 = unset; stored value is (index + 1)
 }
 
 // NewMapper precomputes what the chosen space needs and returns a reusable
@@ -131,7 +132,7 @@ func NewMapper(pal []RGB, space Space) *Mapper {
 		pal:   pal,
 		space: space,
 		shift: 8 - mapperBits,
-		lut:   make([]int32, 1<<(3*mapperBits)),
+		lut:   make([]uint16, 1<<(3*mapperBits)),
 		labs:  labsFor(pal, space),
 	}
 	return m
@@ -144,7 +145,7 @@ func (m *Mapper) Index(c RGB) int {
 		return int(v - 1)
 	}
 	i := m.nearest(m.cellCentre(c))
-	m.lut[k] = int32(i) + 1
+	m.lut[k] = uint16(i) + 1
 	return i
 }
 
@@ -209,7 +210,44 @@ func labsFor(pal []RGB, space Space) []colorspace.OKLab {
 	return out
 }
 
-type box struct{ pixels []RGB }
+type box struct {
+	pixels []RGB
+	axis   int
+	span   int
+}
+
+func makeBox(pixels []RGB) box {
+	var minR, minG, minB uint8 = 255, 255, 255
+	var maxR, maxG, maxB uint8
+	for _, p := range pixels {
+		if p.R < minR {
+			minR = p.R
+		}
+		if p.R > maxR {
+			maxR = p.R
+		}
+		if p.G < minG {
+			minG = p.G
+		}
+		if p.G > maxG {
+			maxG = p.G
+		}
+		if p.B < minB {
+			minB = p.B
+		}
+		if p.B > maxB {
+			maxB = p.B
+		}
+	}
+	axis, span := 0, int(maxR)-int(minR)
+	if d := int(maxG) - int(minG); d > span {
+		axis, span = 1, d
+	}
+	if d := int(maxB) - int(minB); d > span {
+		axis, span = 2, d
+	}
+	return box{pixels: pixels, axis: axis, span: span}
+}
 
 func chanAt(c RGB, axis int) uint8 {
 	switch axis {
@@ -222,42 +260,14 @@ func chanAt(c RGB, axis int) uint8 {
 	}
 }
 
-// widestAxis reports which channel (0=R,1=G,2=B) has the largest range in
-// the box and the size of that range.
-func (b box) widestAxis() (axis, span int) {
-	lo := [3]uint8{255, 255, 255}
-	hi := [3]uint8{0, 0, 0}
-	for _, p := range b.pixels {
-		for a := 0; a < 3; a++ {
-			v := chanAt(p, a)
-			if v < lo[a] {
-				lo[a] = v
-			}
-			if v > hi[a] {
-				hi[a] = v
-			}
-		}
-	}
-	for a := 0; a < 3; a++ {
-		if d := int(hi[a]) - int(lo[a]); d > span {
-			axis, span = a, d
-		}
-	}
-	return axis, span
-}
-
 func (b box) split() (box, box) {
-	axis, _ := b.widestAxis()
-	// slices.SortStableFunc (generic, no reflection) instead of
-	// sort.SliceStable: this runs on every box at every split, and
-	// sort.Slice's reflect.Swapper dominated MedianCut's cost.
+	axis := b.axis
 	slices.SortStableFunc(b.pixels, func(x, y RGB) int {
 		return int(chanAt(x, axis)) - int(chanAt(y, axis))
 	})
 	mid := len(b.pixels) / 2
-	lo := append([]RGB(nil), b.pixels[:mid]...)
-	hi := append([]RGB(nil), b.pixels[mid:]...)
-	return box{lo}, box{hi}
+	// Sub-slice in place: boxes partition the caller's sample slice disjointly.
+	return makeBox(b.pixels[:mid:mid]), makeBox(b.pixels[mid:])
 }
 
 func (b box) mean() RGB {

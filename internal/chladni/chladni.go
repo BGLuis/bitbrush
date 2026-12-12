@@ -131,29 +131,42 @@ func render(raw json.RawMessage, w, h int) (*image.RGBA, error) {
 	}
 
 	// 1. If Glow is enabled, paint faint standing wave interference field
+	// using separable 1D cosine tables (O(w+h) trig calls instead of O(w*h)).
 	if p.Glow {
 		wf := float64(w)
 		hf := float64(h)
 		pix := img.Pix
 		stride := img.Stride
 		br, bg, bb := float64(pal.bg.R), float64(pal.bg.G), float64(pal.bg.B)
-		wr, wg, wb := float64(pal.wave.R), float64(pal.wave.G), float64(pal.wave.B)
+		dr, dg, db := float64(pal.wave.R)-br, float64(pal.wave.G)-bg, float64(pal.wave.B)-bb
 
 		step := 2
 		if w > 800 || h > 800 {
 			step = 3
 		}
 
+		nxCols := (w + step - 1) / step
+		cosNX := make([]float64, nxCols)
+		cosMX := make([]float64, nxCols)
+		for ci, px := 0, 0; px < w; ci, px = ci+1, px+step {
+			x := (float64(px)/wf)*2.0 - 1.0
+			cosNX[ci] = p.A * math.Cos(nPi*x+phase)
+			cosMX[ci] = p.B * math.Cos(mPi*x)
+		}
+
 		for py := 0; py < h; py += step {
 			y := (float64(py)/hf)*2.0 - 1.0
-			for px := 0; px < w; px += step {
-				x := (float64(px)/wf)*2.0 - 1.0
-				a := math.Abs(ampAt(x, y))
-				// Wave interference intensity in [0, 1]
-				t := math.Min(1.0, a*0.35)
-				cr := uint8(br + (wr-br)*t)
-				cg := uint8(bg + (wg-bg)*t)
-				cb := uint8(bb + (wb-bb)*t)
+			cosMY := math.Cos(mPi * y)
+			cosNY := math.Cos(nPi*y + phase)
+			for ci, px := 0, 0; px < w; ci, px = ci+1, px+step {
+				a := math.Abs(cosNX[ci]*cosMY - cosMX[ci]*cosNY)
+				t := a * 0.35
+				if t > 1.0 {
+					t = 1.0
+				}
+				cr := uint8(br + dr*t)
+				cg := uint8(bg + dg*t)
+				cb := uint8(bb + db*t)
 
 				for dy := 0; dy < step && py+dy < h; dy++ {
 					rowOff := (py + dy) * stride
@@ -173,32 +186,47 @@ func render(raw json.RawMessage, w, h int) (*image.RGBA, error) {
 	rng := rand.New(rand.NewSource(p.Seed))
 	pix := img.Pix
 	stride := img.Stride
-	ir, ig, ib := int(pal.ink.R), int(pal.ink.G), int(pal.ink.B)
+	ir, ig, ib := float64(pal.ink.R), float64(pal.ink.G), float64(pal.ink.B)
 
-	// To settle particles efficiently without expensive multi-step physics,
-	// sample random positions and step down gradient towards the nodal surface (|amp| -> 0)
+	// Step down the exact analytical gradient of |amp(x,y)| using 4 Sincos
+	// calls per step (~5x fewer trig ops than 5-point finite differences).
 	wf := float64(w)
 	hf := float64(h)
-	eps := 0.005
+	anPi := p.A * nPi
+	amPi := p.A * mPi
+	bmPi := p.B * mPi
+	bnPi := p.B * nPi
 
 	for i := 0; i < p.Particles; i++ {
 		x := rng.Float64()*2.0 - 1.0
 		y := rng.Float64()*2.0 - 1.0
 
-		// Gradient descent toward nodal line
 		for step := 0; step < 7; step++ {
-			a := ampAt(x, y)
+			snx, cnx := math.Sincos(nPi*x + phase)
+			smy, cmy := math.Sincos(mPi * y)
+			smx, cmx := math.Sincos(mPi * x)
+			sny, cny := math.Sincos(nPi*y + phase)
+
+			a := p.A*cnx*cmy - p.B*cmx*cny
 			absA := math.Abs(a)
 			if absA < 0.02 {
 				break
 			}
-			gradX := (math.Abs(ampAt(x+eps, y)) - math.Abs(ampAt(x-eps, y))) / (2 * eps)
-			gradY := (math.Abs(ampAt(x, y+eps)) - math.Abs(ampAt(x, y-eps))) / (2 * eps)
-			lenG := math.Hypot(gradX, gradY)
+			gradX := -anPi*snx*cmy + bmPi*smx*cny
+			gradY := -amPi*cnx*smy + bnPi*cmx*sny
+			if a < 0 {
+				gradX = -gradX
+				gradY = -gradY
+			}
+			lenG := math.Sqrt(gradX*gradX + gradY*gradY)
 			if lenG > 1e-6 {
-				stepSize := math.Min(absA*0.25, 0.08)
-				x -= (gradX / lenG) * stepSize
-				y -= (gradY / lenG) * stepSize
+				stepSize := absA * 0.25
+				if stepSize > 0.08 {
+					stepSize = 0.08
+				}
+				inv := stepSize / lenG
+				x -= gradX * inv
+				y -= gradY * inv
 			}
 		}
 
@@ -222,14 +250,11 @@ func render(raw json.RawMessage, w, h int) (*image.RGBA, error) {
 		py := int((yj + 1.0) * 0.5 * hf)
 		if px >= 0 && px < w && py >= 0 && py < h {
 			idx := py*stride + px*4
-			// Alpha blend grain onto canvas
-			r0 := int(pix[idx])
-			g0 := int(pix[idx+1])
-			b0 := int(pix[idx+2])
 			alpha := 0.65 + rng.Float64()*0.35
-			pix[idx] = uint8(float64(r0)*(1-alpha) + float64(ir)*alpha)
-			pix[idx+1] = uint8(float64(g0)*(1-alpha) + float64(ig)*alpha)
-			pix[idx+2] = uint8(float64(b0)*(1-alpha) + float64(ib)*alpha)
+			invA := 1 - alpha
+			pix[idx] = uint8(float64(pix[idx])*invA + ir*alpha)
+			pix[idx+1] = uint8(float64(pix[idx+1])*invA + ig*alpha)
+			pix[idx+2] = uint8(float64(pix[idx+2])*invA + ib*alpha)
 		}
 	}
 

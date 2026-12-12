@@ -34,36 +34,49 @@ func chromaKey(src *image.RGBA, p Params) (*image.RGBA, error) {
 
 	inner := tolerance
 	outer := tolerance + feather
+	maxDist := 255.0 * math.Sqrt(3)
+	invMaxDist := 1.0 / maxDist
+	innerScaled := inner * maxDist
+	outerScaled := outer * maxDist
+	inner2 := innerScaled * innerScaled
+	outer2 := outerScaled * outerScaled
+	hasFeather := outer > inner
+	var invFeather float64
+	if hasFeather {
+		invFeather = 1.0 / (outer - inner)
+	}
+	itr, itg, itb := int(tr), int(tg), int(tb)
+	w4 := w * 4
 
 	for y := 0; y < h; y++ {
 		si := src.PixOffset(b.Min.X, b.Min.Y+y)
-		di := dst.PixOffset(0, y)
-		for x := 0; x < w; x++ {
-			r, g, bl, a := src.Pix[si], src.Pix[si+1], src.Pix[si+2], src.Pix[si+3]
+		srow := src.Pix[si : si+w4 : si+w4]
+		di := y * dst.Stride
+		drow := dst.Pix[di : di+w4 : di+w4]
+		for x := 0; x < w4; x += 4 {
+			r, g, bl, a := srow[x], srow[x+1], srow[x+2], srow[x+3]
 
-			dr := (float64(r) - float64(tr)) / 255.0
-			dg := (float64(g) - float64(tg)) / 255.0
-			db := (float64(bl) - float64(tb)) / 255.0
-			dist := math.Sqrt(dr*dr+dg*dg+db*db) / math.Sqrt(3)
+			dr := int(r) - itr
+			dg := int(g) - itg
+			db := int(bl) - itb
+			d2 := float64(dr*dr + dg*dg + db*db)
 
 			var newAlpha uint8
-			if dist <= inner {
-				// fully matched
+			if d2 <= inner2 {
 				if invert {
 					newAlpha = a
 				} else {
 					newAlpha = 0
 				}
-			} else if outer > inner && dist <= outer {
-				// feather zone
-				t := (dist - inner) / (outer - inner) // 0 at inner, 1 at outer
+			} else if hasFeather && d2 <= outer2 {
+				dist := math.Sqrt(d2) * invMaxDist
+				t := (dist - inner) * invFeather
 				if invert {
 					newAlpha = uint8(float64(a) * (1 - t))
 				} else {
 					newAlpha = uint8(float64(a) * t)
 				}
 			} else {
-				// outside: keep original
 				if invert {
 					newAlpha = 0
 				} else {
@@ -71,12 +84,10 @@ func chromaKey(src *image.RGBA, p Params) (*image.RGBA, error) {
 				}
 			}
 
-			dst.Pix[di] = r
-			dst.Pix[di+1] = g
-			dst.Pix[di+2] = bl
-			dst.Pix[di+3] = newAlpha
-			si += 4
-			di += 4
+			drow[x] = r
+			drow[x+1] = g
+			drow[x+2] = bl
+			drow[x+3] = newAlpha
 		}
 	}
 	return dst, nil
@@ -100,27 +111,34 @@ func lumaKey(src *image.RGBA, p Params) (*image.RGBA, error) {
 	w, h := b.Dx(), b.Dy()
 	dst := newLike(src)
 
-	inner := threshold
-	outer := threshold + feather
+	inner := threshold * 255.0
+	outer := (threshold + feather) * 255.0
+	hasFeather := outer > inner
+	var invFeather float64
+	if hasFeather {
+		invFeather = 1.0 / (outer - inner)
+	}
+	w4 := w * 4
 
 	for y := 0; y < h; y++ {
 		si := src.PixOffset(b.Min.X, b.Min.Y+y)
-		di := dst.PixOffset(0, y)
-		for x := 0; x < w; x++ {
-			r, g, bl, a := src.Pix[si], src.Pix[si+1], src.Pix[si+2], src.Pix[si+3]
+		srow := src.Pix[si : si+w4 : si+w4]
+		di := y * dst.Stride
+		drow := dst.Pix[di : di+w4 : di+w4]
+		for x := 0; x < w4; x += 4 {
+			r, g, bl, a := srow[x], srow[x+1], srow[x+2], srow[x+3]
 
-			// Rec.709 luma, gamma-encoded (fast approximation)
-			lumF := (0.2126*float64(r) + 0.7152*float64(g) + 0.0722*float64(bl)) / 255.0
+			lum255 := 0.2126*float64(r) + 0.7152*float64(g) + 0.0722*float64(bl)
 
 			var newAlpha uint8
-			if lumF <= inner {
+			if lum255 <= inner {
 				if invert {
 					newAlpha = a
 				} else {
 					newAlpha = 0
 				}
-			} else if outer > inner && lumF <= outer {
-				t := (lumF - inner) / (outer - inner)
+			} else if hasFeather && lum255 <= outer {
+				t := (lum255 - inner) * invFeather
 				if invert {
 					newAlpha = uint8(float64(a) * (1 - t))
 				} else {
@@ -134,12 +152,10 @@ func lumaKey(src *image.RGBA, p Params) (*image.RGBA, error) {
 				}
 			}
 
-			dst.Pix[di] = r
-			dst.Pix[di+1] = g
-			dst.Pix[di+2] = bl
-			dst.Pix[di+3] = newAlpha
-			si += 4
-			di += 4
+			drow[x] = r
+			drow[x+1] = g
+			drow[x+2] = bl
+			drow[x+3] = newAlpha
 		}
 	}
 	return dst, nil

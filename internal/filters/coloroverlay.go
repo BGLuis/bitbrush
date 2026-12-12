@@ -27,52 +27,73 @@ func ColorOverlay(src *image.RGBA, p Params) (*image.RGBA, error) {
 	}
 
 	or, og, ob := float64(ov.R)/255, float64(ov.G)/255, float64(ov.B)/255
-	ovLuma := 0.2126*or + 0.7152*og + 0.0722*ob
+	w4 := w * 4
 
-	blend := func(base, over float64) float64 {
-		switch mode {
-		case "multiply":
-			return base * over
-		case "screen":
-			return 1 - (1-base)*(1-over)
-		case "overlay":
-			if base < 0.5 {
-				return 2 * base * over
+	if mode != "color" {
+		// Channel-independent modes reduce to three 256-entry LUTs.
+		blend := func(base, over float64) float64 {
+			switch mode {
+			case "multiply":
+				return base * over
+			case "screen":
+				return 1 - (1-base)*(1-over)
+			case "overlay":
+				if base < 0.5 {
+					return 2 * base * over
+				}
+				return 1 - 2*(1-base)*(1-over)
+			default: // "normal"
+				return over
 			}
-			return 1 - 2*(1-base)*(1-over)
-		default: // "normal"
-			return over
 		}
+		var lutR, lutG, lutB [256]uint8
+		for i := 0; i < 256; i++ {
+			v := float64(i) / 255
+			lutR[i] = clampU8(math.Round((v + (blend(v, or)-v)*opacity) * 255))
+			lutG[i] = clampU8(math.Round((v + (blend(v, og)-v)*opacity) * 255))
+			lutB[i] = clampU8(math.Round((v + (blend(v, ob)-v)*opacity) * 255))
+		}
+		for y := 0; y < h; y++ {
+			si := src.PixOffset(b.Min.X, b.Min.Y+y)
+			srow := src.Pix[si : si+w4 : si+w4]
+			di := y * dst.Stride
+			drow := dst.Pix[di : di+w4 : di+w4]
+			for x := 0; x < w4; x += 4 {
+				drow[x] = lutR[srow[x]]
+				drow[x+1] = lutG[srow[x+1]]
+				drow[x+2] = lutB[srow[x+2]]
+				drow[x+3] = srow[x+3]
+			}
+		}
+		return dst, nil
 	}
+
+	ovLuma := 0.2126*or + 0.7152*og + 0.0722*ob
+	invOvLuma := 0.0
+	if ovLuma > 1e-6 {
+		invOvLuma = 1.0 / ovLuma
+	}
+	inv255 := 1.0 / 255.0
 
 	for y := 0; y < h; y++ {
 		si := src.PixOffset(b.Min.X, b.Min.Y+y)
-		di := dst.PixOffset(0, y)
-		for x := 0; x < w; x++ {
-			br := float64(src.Pix[si]) / 255
-			bg := float64(src.Pix[si+1]) / 255
-			bb := float64(src.Pix[si+2]) / 255
+		srow := src.Pix[si : si+w4 : si+w4]
+		di := y * dst.Stride
+		drow := dst.Pix[di : di+w4 : di+w4]
+		for x := 0; x < w4; x += 4 {
+			br := float64(srow[x]) * inv255
+			bg := float64(srow[x+1]) * inv255
+			bb := float64(srow[x+2]) * inv255
 
-			var rr, rg, rb float64
-			if mode == "color" {
-				// Keep the base luma, take the overlay's hue: scale the
-				// overlay so its luma matches this pixel's.
-				bl := 0.2126*br + 0.7152*bg + 0.0722*bb
-				k := 0.0
-				if ovLuma > 1e-6 {
-					k = bl / ovLuma
-				}
-				rr, rg, rb = or*k, og*k, ob*k
-			} else {
-				rr, rg, rb = blend(br, or), blend(bg, og), blend(bb, ob)
-			}
+			// Keep the base luma, take the overlay's hue: scale the
+			// overlay so its luma matches this pixel's.
+			k := (0.2126*br + 0.7152*bg + 0.0722*bb) * invOvLuma
+			rr, rg, rb := or*k, og*k, ob*k
 
-			dst.Pix[di] = clampU8(math.Round((br + (rr-br)*opacity) * 255))
-			dst.Pix[di+1] = clampU8(math.Round((bg + (rg-bg)*opacity) * 255))
-			dst.Pix[di+2] = clampU8(math.Round((bb + (rb-bb)*opacity) * 255))
-			dst.Pix[di+3] = src.Pix[si+3]
-			si += 4
-			di += 4
+			drow[x] = clampU8(math.Round((br + (rr-br)*opacity) * 255))
+			drow[x+1] = clampU8(math.Round((bg + (rg-bg)*opacity) * 255))
+			drow[x+2] = clampU8(math.Round((bb + (rb-bb)*opacity) * 255))
+			drow[x+3] = srow[x+3]
 		}
 	}
 	return dst, nil

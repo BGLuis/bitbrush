@@ -51,7 +51,9 @@ func renderComposite(_ js.Value, args []js.Value) (result any) {
 
 	var base *image.RGBA
 	if t := args[0].Type(); t != js.TypeNull && t != js.TypeUndefined {
-		b, err := decodeImageFresh(args[0], args[1], args[2])
+		// Safe to reuse ioBuf: decodeImageList uses its own buffer and
+		// compositor.Evaluate never mutates base or returns it aliasing out.
+		b, err := decodeImage(args[0], args[1], args[2])
 		if err != nil {
 			return errComposite(err)
 		}

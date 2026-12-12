@@ -74,6 +74,9 @@ func kmeansPixels(pixels []RGB, k int, opt KMeansOptions) []RGB {
 		assign[i] = -1
 	}
 
+	sums := make([][3]float64, k)
+	counts := make([]int, k)
+
 	for it := 0; it < iters; it++ {
 		changed := false
 		for i, p := range pts {
@@ -92,8 +95,8 @@ func kmeansPixels(pixels []RGB, k int, opt KMeansOptions) []RGB {
 			break
 		}
 
-		sums := make([][3]float64, k)
-		counts := make([]int, k)
+		clear(sums)
+		clear(counts)
 		for i, p := range pts {
 			a := assign[i]
 			sums[a][0] += p[0]
@@ -120,29 +123,32 @@ func kmeansPixels(pixels []RGB, k int, opt KMeansOptions) []RGB {
 
 // kmeansPlusPlusInit picks k initial centres by the k-means++ rule, driven
 // entirely by a math/rand stream seeded with seed, so the choice is
-// reproducible.
+// reproducible. Maintains running minimum squared distances in O(N*K) instead
+// of rescanning every prior centre in O(N*K^2).
 func kmeansPlusPlusInit(pts [][3]float64, k int, seed int64) [][3]float64 {
 	rng := rand.New(rand.NewSource(seed))
 	centers := make([][3]float64, 0, k)
-	centers = append(centers, pts[rng.Intn(len(pts))])
+	first := pts[rng.Intn(len(pts))]
+	centers = append(centers, first)
 
 	d2 := make([]float64, len(pts))
+	for i := range d2 {
+		d2[i] = math.Inf(1)
+	}
+	newest := first
 	for len(centers) < k {
 		var sum float64
 		for i, p := range pts {
-			best := dist2(p, centers[0])
-			for ci := 1; ci < len(centers); ci++ {
-				if d := dist2(p, centers[ci]); d < best {
-					best = d
-				}
+			if d := dist2(p, newest); d < d2[i] {
+				d2[i] = d
 			}
-			d2[i] = best
-			sum += best
+			sum += d2[i]
 		}
 		if sum == 0 {
 			// Every point already coincides with a centre; the remaining
 			// slots cannot be distinguished. Repeat an arbitrary point.
-			centers = append(centers, pts[rng.Intn(len(pts))])
+			newest = pts[rng.Intn(len(pts))]
+			centers = append(centers, newest)
 			continue
 		}
 		target := rng.Float64() * sum
@@ -154,7 +160,8 @@ func kmeansPlusPlusInit(pts [][3]float64, k int, seed int64) [][3]float64 {
 				break
 			}
 		}
-		centers = append(centers, pts[chosen])
+		newest = pts[chosen]
+		centers = append(centers, newest)
 	}
 	return centers
 }

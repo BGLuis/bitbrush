@@ -136,13 +136,23 @@ func resolveSource(layer Layer, base *image.RGBA, extras []*image.RGBA, w, h int
 		if base == nil {
 			return nil, fmt.Errorf("source %q but no base image", layer.Source)
 		}
-		return cloneRGBA(base), nil
+		// Downstream stages (Fit, ApplyTransform, filters.Apply, Composite,
+		// mask.Compose) never mutate their input; only clone to normalise a
+		// non-zero-origin sub-image.
+		if base.Rect.Min != (image.Point{}) {
+			return cloneRGBA(base), nil
+		}
+		return base, nil
 
 	case SourceImage:
 		if layer.ImageIndex < 0 || layer.ImageIndex >= len(extras) || extras[layer.ImageIndex] == nil {
 			return nil, fmt.Errorf("image index %d out of range (%d extras)", layer.ImageIndex, len(extras))
 		}
-		return cloneRGBA(extras[layer.ImageIndex]), nil
+		ex := extras[layer.ImageIndex]
+		if ex.Rect.Min != (image.Point{}) {
+			return cloneRGBA(ex), nil
+		}
+		return ex, nil
 
 	case SourceGenerator:
 		return generators.Render(layer.Generator, layer.GenParams, w, h)

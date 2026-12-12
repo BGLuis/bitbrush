@@ -70,12 +70,21 @@ func EncodeGIF(frames []*image.RGBA, opt Options) ([]byte, error) {
 		},
 	}
 
+	// Deduplicate shared frame pointers (e.g. PingPong mirrored halves) so we
+	// don't re-quantise or duplicate paletted buffers for identical frames.
+	palettedBySrc := make(map[*image.RGBA]*image.Paletted, len(frames))
 	for i, frame := range frames {
-		out.Image[i] = paletteFrame(frame, cp, mapper, transIndex)
+		p, ok := palettedBySrc[frame]
+		if !ok {
+			p = paletteFrame(frame, cp, mapper, transIndex)
+			palettedBySrc[frame] = p
+		}
+		out.Image[i] = p
 		out.Delay[i] = delay
 	}
 
 	var buf bytes.Buffer
+	buf.Grow(w * h * len(frames) / 4)
 	if err := gif.EncodeAll(&buf, out); err != nil {
 		return nil, err
 	}
@@ -89,18 +98,33 @@ func paletteFrame(src *image.RGBA, cp color.Palette, mapper *palette.Mapper, tra
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
 	dst := image.NewPaletted(image.Rect(0, 0, w, h), cp)
+	w4 := w * 4
+
+	if transIndex >= 0 {
+		tIdx := uint8(transIndex)
+		for y := 0; y < h; y++ {
+			srcRow := src.PixOffset(b.Min.X, b.Min.Y+y)
+			srow := src.Pix[srcRow : srcRow+w4 : srcRow+w4]
+			drow := dst.Pix[y*dst.Stride : y*dst.Stride+w : y*dst.Stride+w]
+			for x := 0; x < w; x++ {
+				s := x * 4
+				if srow[s+3] == 0 {
+					drow[x] = tIdx
+					continue
+				}
+				drow[x] = uint8(mapper.Index(palette.RGB{R: srow[s], G: srow[s+1], B: srow[s+2]}))
+			}
+		}
+		return dst
+	}
 
 	for y := 0; y < h; y++ {
 		srcRow := src.PixOffset(b.Min.X, b.Min.Y+y)
-		dstRow := dst.PixOffset(0, y)
+		srow := src.Pix[srcRow : srcRow+w4 : srcRow+w4]
+		drow := dst.Pix[y*dst.Stride : y*dst.Stride+w : y*dst.Stride+w]
 		for x := 0; x < w; x++ {
-			s := srcRow + x*4
-			if transIndex >= 0 && src.Pix[s+3] == 0 {
-				dst.Pix[dstRow+x] = uint8(transIndex)
-				continue
-			}
-			idx := mapper.Index(palette.RGB{R: src.Pix[s], G: src.Pix[s+1], B: src.Pix[s+2]})
-			dst.Pix[dstRow+x] = uint8(idx)
+			s := x * 4
+			drow[x] = uint8(mapper.Index(palette.RGB{R: srow[s], G: srow[s+1], B: srow[s+2]}))
 		}
 	}
 	return dst
@@ -124,20 +148,25 @@ func samplePixels(frames []*image.RGBA) (samples []palette.RGB, hasTransparent b
 	}
 
 	samples = make([]palette.RGB, 0, min(total, maxPaletteSamples)+1)
-	idx := 0
+	rem := 1
 	for _, f := range frames {
 		b := f.Bounds()
 		w, h := b.Dx(), b.Dy()
+		w4 := w * 4
 		for y := 0; y < h; y++ {
 			row := f.PixOffset(b.Min.X, b.Min.Y+y)
-			for x := 0; x < w; x++ {
-				i := row + x*4
-				if f.Pix[i+3] == 0 {
+			srow := f.Pix[row : row+w4 : row+w4]
+			for x := 0; x < w4; x += 4 {
+				rem--
+				if srow[x+3] == 0 {
 					hasTransparent = true
-				} else if idx%step == 0 {
-					samples = append(samples, palette.RGB{R: f.Pix[i], G: f.Pix[i+1], B: f.Pix[i+2]})
+					if rem == 0 {
+						rem = step
+					}
+				} else if rem == 0 {
+					samples = append(samples, palette.RGB{R: srow[x], G: srow[x+1], B: srow[x+2]})
+					rem = step
 				}
-				idx++
 			}
 		}
 	}

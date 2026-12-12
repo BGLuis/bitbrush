@@ -20,15 +20,22 @@ var (
 	blueNoiseTile [blueNoiseDim * blueNoiseDim]float64
 )
 
+func ensureBlueNoise() {
+	blueNoiseOnce.Do(buildBlueNoise)
+}
+
 func blueNoiseAt(x, y int) float64 {
 	blueNoiseOnce.Do(buildBlueNoise)
-	x = ((x % blueNoiseDim) + blueNoiseDim) % blueNoiseDim
-	y = ((y % blueNoiseDim) + blueNoiseDim) % blueNoiseDim
-	return blueNoiseTile[y*blueNoiseDim+x]
+	return blueNoiseTile[(y&(blueNoiseDim-1))*blueNoiseDim+(x&(blueNoiseDim-1))]
+}
+
+func blueNoiseAtReady(x, y int) float64 {
+	return blueNoiseTile[(y&(blueNoiseDim-1))*blueNoiseDim+(x&(blueNoiseDim-1))]
 }
 
 func buildBlueNoise() {
 	const n = blueNoiseDim
+	const mask = n - 1
 	const sigma = 1.9
 	// Gaussian energy kernel, toroidal, precomputed offsets within 3 sigma.
 	rad := int(math.Ceil(3 * sigma))
@@ -46,11 +53,11 @@ func buildBlueNoise() {
 	binary := make([]bool, n*n)
 	energy := make([]float64, n*n)
 	splat := func(i int, sign float64) {
-		x0, y0 := i%n, i/n
+		x0, y0 := i&mask, i>>6
 		for _, k := range kernel {
-			xx := ((x0+k.dx)%n + n) % n
-			yy := ((y0+k.dy)%n + n) % n
-			energy[yy*n+xx] += sign * k.wgt
+			xx := (x0 + k.dx) & mask
+			yy := (y0 + k.dy) & mask
+			energy[(yy<<6)|xx] += sign * k.wgt
 		}
 	}
 	tightestCluster := func() int {
@@ -77,7 +84,7 @@ func buildBlueNoise() {
 	initialCount := n * n / 10
 	placed := 0
 	for i := 0; i < n*n && placed < initialCount; i++ {
-		if hashNoise(i%n, i/n, 12345) < 0.1 {
+		if hashNoise(i&mask, i>>6, 12345) < 0.1 {
 			binary[i] = true
 			splat(i, +1)
 			placed++
@@ -104,11 +111,11 @@ func buildBlueNoise() {
 	work := append([]bool(nil), binary...)
 	we := append([]float64(nil), energy...)
 	splatW := func(i int, sign float64) {
-		x0, y0 := i%n, i/n
+		x0, y0 := i&mask, i>>6
 		for _, k := range kernel {
-			xx := ((x0+k.dx)%n + n) % n
-			yy := ((y0+k.dy)%n + n) % n
-			we[yy*n+xx] += sign * k.wgt
+			xx := (x0 + k.dx) & mask
+			yy := (y0 + k.dy) & mask
+			we[(yy<<6)|xx] += sign * k.wgt
 		}
 	}
 	for r := placed - 1; r >= 0; r-- {

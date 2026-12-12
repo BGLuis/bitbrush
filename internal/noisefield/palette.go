@@ -1,8 +1,6 @@
 package noisefield
 
 import (
-	"math"
-
 	"bitbrush/internal/colorspace"
 )
 
@@ -33,6 +31,32 @@ func linearizeStops(stops []RGB) []linRGB {
 //
 // TODO: optional OKLab ramp — interpolate through OKLab for perceptually
 // even stops once colorspace exposes the round trip.
+const encodeLUTN = 4096
+
+var encodeF64LUT [encodeLUTN + 1]float64
+
+func init() {
+	for i := 0; i <= encodeLUTN; i++ {
+		encodeF64LUT[i] = colorspace.EncodeChannel(float64(i) / encodeLUTN)
+	}
+}
+
+func encodeChannelFast(c float64) float64 {
+	if c <= 0 {
+		return 0
+	}
+	if c >= 1 {
+		return 1
+	}
+	f := c * encodeLUTN
+	i := int(f)
+	if i >= encodeLUTN {
+		return 1
+	}
+	frac := f - float64(i)
+	return encodeF64LUT[i] + frac*(encodeF64LUT[i+1]-encodeF64LUT[i])
+}
+
 func paletteSRGB(lin []linRGB, t float64) vec3 {
 	var l linRGB
 	if len(lin) == 1 {
@@ -40,7 +64,7 @@ func paletteSRGB(lin []linRGB, t float64) vec3 {
 	} else {
 		t = clampf(t, 0.0, 1.0)
 		f := t * float64(len(lin)-1)
-		i := int(math.Floor(f))
+		i := int(f)
 		if i < 0 {
 			i = 0
 		}
@@ -56,8 +80,8 @@ func paletteSRGB(lin []linRGB, t float64) vec3 {
 		}
 	}
 	return vec3{
-		colorspace.EncodeChannel(l.r),
-		colorspace.EncodeChannel(l.g),
-		colorspace.EncodeChannel(l.b),
+		encodeChannelFast(l.r),
+		encodeChannelFast(l.g),
+		encodeChannelFast(l.b),
 	}
 }

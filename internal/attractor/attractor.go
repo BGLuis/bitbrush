@@ -87,19 +87,77 @@ func render(raw json.RawMessage, w, h int) (*image.RGBA, error) {
 	acc := generators.NewAccumulator(w, h)
 	rx, ry := x, y // same post-warm-up start as the bounds pass
 	px, py := x, y
-	for i := 0; i < p.Iterations; i++ {
-		rx, ry = next(rx, ry)
-		sx := cx + (rx-cxData)*scale
-		sy := cy + (ry-cyData)*scale
-		ix, iy := int(sx), int(sy)
-		if p.ColorBySpeed {
-			sp := math.Hypot(rx-px, ry-py)
-			r, g, b := hsv(0.66-math.Min(sp*0.7, 0.66), 0.72, 1)
-			acc.Add(ix, iy, r, g, b)
-		} else {
-			acc.Add(ix, iy, 0, 0, 0)
+	a, b, c, d := p.A, p.B, p.C, p.D
+	offX := cx - cxData*scale
+	offY := cy - cyData*scale
+	iters := p.Iterations
+
+	if p.ColorBySpeed {
+		const speedLUTN = 256
+		var speedLUT [speedLUTN + 1][3]float64
+		for i := 0; i <= speedLUTN; i++ {
+			hue := 0.66 * (1.0 - float64(i)/speedLUTN)
+			r, g, bl := hsv(hue, 0.72, 1)
+			speedLUT[i] = [3]float64{r, g, bl}
 		}
-		px, py = rx, ry
+		const speedScale = (0.7 / 0.66) * speedLUTN
+
+		switch p.Type {
+		case "dejong":
+			for i := 0; i < iters; i++ {
+				rx, ry = math.Sin(a*ry)-math.Cos(b*rx), math.Sin(c*rx)-math.Cos(d*ry)
+				dx, dy := rx-px, ry-py
+				idx := int(math.Sqrt(dx*dx+dy*dy)*speedScale + 0.5)
+				if idx > speedLUTN {
+					idx = speedLUTN
+				}
+				rgb := speedLUT[idx]
+				acc.Add(int(offX+rx*scale), int(offY+ry*scale), rgb[0], rgb[1], rgb[2])
+				px, py = rx, ry
+			}
+		case "svensson":
+			for i := 0; i < iters; i++ {
+				rx, ry = d*math.Sin(a*rx)-math.Sin(b*ry), c*math.Cos(a*rx)+math.Cos(b*ry)
+				dx, dy := rx-px, ry-py
+				idx := int(math.Sqrt(dx*dx+dy*dy)*speedScale + 0.5)
+				if idx > speedLUTN {
+					idx = speedLUTN
+				}
+				rgb := speedLUT[idx]
+				acc.Add(int(offX+rx*scale), int(offY+ry*scale), rgb[0], rgb[1], rgb[2])
+				px, py = rx, ry
+			}
+		default: // clifford
+			for i := 0; i < iters; i++ {
+				rx, ry = math.Sin(a*ry)+c*math.Cos(a*rx), math.Sin(b*rx)+d*math.Cos(b*ry)
+				dx, dy := rx-px, ry-py
+				idx := int(math.Sqrt(dx*dx+dy*dy)*speedScale + 0.5)
+				if idx > speedLUTN {
+					idx = speedLUTN
+				}
+				rgb := speedLUT[idx]
+				acc.Add(int(offX+rx*scale), int(offY+ry*scale), rgb[0], rgb[1], rgb[2])
+				px, py = rx, ry
+			}
+		}
+	} else {
+		switch p.Type {
+		case "dejong":
+			for i := 0; i < iters; i++ {
+				rx, ry = math.Sin(a*ry)-math.Cos(b*rx), math.Sin(c*rx)-math.Cos(d*ry)
+				acc.AddHit(int(offX+rx*scale), int(offY+ry*scale))
+			}
+		case "svensson":
+			for i := 0; i < iters; i++ {
+				rx, ry = d*math.Sin(a*rx)-math.Sin(b*ry), c*math.Cos(a*rx)+math.Cos(b*ry)
+				acc.AddHit(int(offX+rx*scale), int(offY+ry*scale))
+			}
+		default: // clifford
+			for i := 0; i < iters; i++ {
+				rx, ry = math.Sin(a*ry)+c*math.Cos(a*rx), math.Sin(b*rx)+d*math.Cos(b*ry)
+				acc.AddHit(int(offX+rx*scale), int(offY+ry*scale))
+			}
+		}
 	}
 
 	bg := generators.ParseHex(p.Background, color.RGBA{7, 7, 11, 255})

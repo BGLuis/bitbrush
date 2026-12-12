@@ -36,6 +36,7 @@ func GlyphScreen(src *image.RGBA, p Params) (*image.RGBA, error) {
 		return dst, nil
 	}
 	half := weight/2 + 0.5
+	half2 := half * half
 
 	for cy := 0; cy < h; cy += cell {
 		y1 := min(cy+cell, h)
@@ -56,54 +57,72 @@ func GlyphScreen(src *image.RGBA, p Params) (*image.RGBA, error) {
 			fcx := float64(cx) + float64(cw)/2
 			fcy := float64(cy) + float64(chh)/2
 			rad := t * math.Min(float64(cw), float64(chh)) / 2
+			rad2 := rad * rad
+
+			// Precompute the cell's ink colour once instead of lerping per pixel.
+			var inkR, inkG, inkB uint8
+			if shape == "dot" || shape == "diamond" {
+				inkR, inkG, inkB = fg.R, fg.G, fg.B
+			} else {
+				inkR = lerpByte(bg.R, fg.R, t)
+				inkG = lerpByte(bg.G, fg.G, t)
+				inkB = lerpByte(bg.B, fg.B, t)
+			}
+
+			// Precompute cell diagonal segment constants once per cell.
+			dxDiag := float64(cw)
+			dyDiag := float64(chh)
+			invDiagL2 := 1.0 / (dxDiag*dxDiag + dyDiag*dyDiag)
+			fcx0, fcy0, fcy1 := float64(cx), float64(cy), float64(y1)
 
 			for y := cy; y < y1; y++ {
 				di := dst.PixOffset(cx, y)
 				si := src.PixOffset(b.Min.X+cx, b.Min.Y+y)
+				py := float64(y) + 0.5
+				adY := math.Abs(py - fcy)
 				for x := cx; x < x1; x++ {
-					px, py := float64(x)+0.5, float64(y)+0.5
-					cov := 0.0
+					px := float64(x) + 0.5
+					var hit bool
 					switch shape {
 					case "dot":
-						if math.Hypot(px-fcx, py-fcy) <= rad {
-							cov = 1
-						}
+						ddx, ddy := px-fcx, py-fcy
+						hit = ddx*ddx+ddy*ddy <= rad2
 					case "diamond":
-						if math.Abs(px-fcx)+math.Abs(py-fcy) <= rad {
-							cov = 1
-						}
+						hit = math.Abs(px-fcx)+adY <= rad
 					case "vertical":
-						if math.Abs(px-fcx) <= half {
-							cov = t
-						}
+						hit = math.Abs(px-fcx) <= half
 					case "horizontal":
-						if math.Abs(py-fcy) <= half {
-							cov = t
-						}
+						hit = adY <= half
 					case "plus":
-						if math.Abs(px-fcx) <= half || math.Abs(py-fcy) <= half {
-							cov = t
-						}
-					case "diagonal": // '/'
-						if distToSeg(px, py, float64(cx), float64(y1), float64(x1), float64(cy)) <= half {
-							cov = t
-						}
-					case "backslash": // '\'
-						if distToSeg(px, py, float64(cx), float64(cy), float64(x1), float64(y1)) <= half {
-							cov = t
-						}
+						hit = math.Abs(px-fcx) <= half || adY <= half
+					case "diagonal": // '/' from (cx, y1) to (x1, cy)
+						pax, pay := px-fcx0, py-fcy1
+						u := clampF((pax*dxDiag-pay*dyDiag)*invDiagL2, 0, 1)
+						ex, ey := pax-u*dxDiag, pay+u*dyDiag
+						hit = ex*ex+ey*ey <= half2
+					case "backslash": // '\' from (cx, cy) to (x1, y1)
+						pax, pay := px-fcx0, py-fcy0
+						u := clampF((pax*dxDiag+pay*dyDiag)*invDiagL2, 0, 1)
+						ex, ey := pax-u*dxDiag, pay-u*dyDiag
+						hit = ex*ex+ey*ey <= half2
 					default: // "cross" — an X
-						d := math.Min(
-							distToSeg(px, py, float64(cx), float64(cy), float64(x1), float64(y1)),
-							distToSeg(px, py, float64(cx), float64(y1), float64(x1), float64(cy)),
-						)
-						if d <= half {
-							cov = t
+						pax1, pay1 := px-fcx0, py-fcy0
+						u1 := clampF((pax1*dxDiag+pay1*dyDiag)*invDiagL2, 0, 1)
+						ex1, ey1 := pax1-u1*dxDiag, pay1-u1*dyDiag
+						if ex1*ex1+ey1*ey1 <= half2 {
+							hit = true
+						} else {
+							pay2 := py - fcy1
+							u2 := clampF((pax1*dxDiag-pay2*dyDiag)*invDiagL2, 0, 1)
+							ex2, ey2 := pax1-u2*dxDiag, pay2+u2*dyDiag
+							hit = ex2*ex2+ey2*ey2 <= half2
 						}
 					}
-					dst.Pix[di] = lerpByte(bg.R, fg.R, cov)
-					dst.Pix[di+1] = lerpByte(bg.G, fg.G, cov)
-					dst.Pix[di+2] = lerpByte(bg.B, fg.B, cov)
+					if hit {
+						dst.Pix[di], dst.Pix[di+1], dst.Pix[di+2] = inkR, inkG, inkB
+					} else {
+						dst.Pix[di], dst.Pix[di+1], dst.Pix[di+2] = bg.R, bg.G, bg.B
+					}
 					dst.Pix[di+3] = src.Pix[si+3]
 					di += 4
 					si += 4
@@ -115,16 +134,3 @@ func GlyphScreen(src *image.RGBA, p Params) (*image.RGBA, error) {
 }
 
 func init() { Register("glyphscreen", GlyphScreen) }
-
-// distToSeg is the Euclidean distance from (px,py) to the segment
-// (ax,ay)-(bx,by).
-func distToSeg(px, py, ax, ay, bx, by float64) float64 {
-	dx, dy := bx-ax, by-ay
-	l2 := dx*dx + dy*dy
-	if l2 == 0 {
-		return math.Hypot(px-ax, py-ay)
-	}
-	u := ((px-ax)*dx + (py-ay)*dy) / l2
-	u = clampF(u, 0, 1)
-	return math.Hypot(px-(ax+u*dx), py-(ay+u*dy))
-}

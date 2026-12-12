@@ -103,12 +103,17 @@ func Voxel(src *image.RGBA, p Params) (*image.RGBA, error) {
 			fillQuad(dst, src, top, shadeCol(base, topShade))
 
 			if outline > 0 {
-				for _, f := range [3][4][2]float64{left, right, top} {
-					for e := 0; e < 4; e++ {
-						a, c := f[e], f[(e+1)%4]
-						strokeSeg(dst, a[0], a[1], c[0], c[1], outline/2+0.5, outlineCol)
-					}
+				hw := outline/2 + 0.5
+				// Draw each unique visible edge once (9 edges instead of 12).
+				edges := [9][2][2]float64{
+					{left[0], left[1]}, {left[1], left[2]}, {left[3], left[0]},
+					{right[0], right[1]}, {right[1], right[2]}, {right[3], right[0]},
+					{top[0], top[1]}, {top[1], top[2]}, {top[2], top[3]},
 				}
+				for _, ed := range edges {
+					strokeSeg(dst, ed[0][0], ed[0][1], ed[1][0], ed[1][1], hw, outlineCol)
+				}
+				strokeSeg(dst, top[3][0], top[3][1], top[0][0], top[0][1], hw, outlineCol)
 			}
 		}
 	}
@@ -124,8 +129,12 @@ func fillQuad(dst, src *image.RGBA, q [4][2]float64, col color.RGBA) {
 	w, h := b.Dx(), b.Dy()
 	minY, maxY := q[0][1], q[0][1]
 	for _, pt := range q {
-		minY = math.Min(minY, pt[1])
-		maxY = math.Max(maxY, pt[1])
+		if pt[1] < minY {
+			minY = pt[1]
+		}
+		if pt[1] > maxY {
+			maxY = pt[1]
+		}
 	}
 	y0 := clampInt(int(math.Floor(minY)), 0, h)
 	y1 := clampInt(int(math.Ceil(maxY)), 0, h)
@@ -135,14 +144,18 @@ func fillQuad(dst, src *image.RGBA, q [4][2]float64, col color.RGBA) {
 		hit := false
 		for e := 0; e < 4; e++ {
 			ax, ay := q[e][0], q[e][1]
-			bx, by := q[(e+1)%4][0], q[(e+1)%4][1]
+			bx, by := q[(e+1)&3][0], q[(e+1)&3][1]
 			if (ay <= yc) == (by <= yc) {
 				continue
 			}
 			t := (yc - ay) / (by - ay)
 			x := ax + t*(bx-ax)
-			xl = math.Min(xl, x)
-			xr = math.Max(xr, x)
+			if x < xl {
+				xl = x
+			}
+			if x > xr {
+				xr = x
+			}
 			hit = true
 		}
 		if !hit {
@@ -150,11 +163,16 @@ func fillQuad(dst, src *image.RGBA, q [4][2]float64, col color.RGBA) {
 		}
 		x0 := clampInt(int(math.Ceil(xl-0.5)), 0, w)
 		x1 := clampInt(int(math.Floor(xr-0.5))+1, 0, w)
+		if x0 >= x1 {
+			continue
+		}
+		di := y*dst.Stride + x0*4
+		si := src.PixOffset(b.Min.X+x0, b.Min.Y+y)
 		for x := x0; x < x1; x++ {
-			di := dst.PixOffset(x, y)
-			si := src.PixOffset(b.Min.X+x, b.Min.Y+y)
 			dst.Pix[di], dst.Pix[di+1], dst.Pix[di+2] = col.R, col.G, col.B
 			dst.Pix[di+3] = src.Pix[si+3]
+			di += 4
+			si += 4
 		}
 	}
 }
@@ -168,12 +186,40 @@ func strokeSeg(dst *image.RGBA, ax, ay, bx, by, hw float64, col color.RGBA) {
 	maxX := clampInt(int(math.Ceil(math.Max(ax, bx)+hw)), 0, w)
 	minY := clampInt(int(math.Floor(math.Min(ay, by)-hw)), 0, h)
 	maxY := clampInt(int(math.Ceil(math.Max(ay, by)+hw)), 0, h)
+	if minX >= maxX || minY >= maxY {
+		return
+	}
+	dx, dy := bx-ax, by-ay
+	l2 := dx*dx + dy*dy
+	invL2 := 0.0
+	if l2 > 0 {
+		invL2 = 1.0 / l2
+	}
+	hw2 := hw * hw
 	for y := minY; y < maxY; y++ {
+		py := float64(y) + 0.5
+		pay := py - ay
+		o := y*dst.Stride + minX*4
 		for x := minX; x < maxX; x++ {
-			if distToSeg(float64(x)+0.5, float64(y)+0.5, ax, ay, bx, by) <= hw {
-				o := dst.PixOffset(x, y)
+			pax := float64(x) + 0.5 - ax
+			var dist2 float64
+			if l2 == 0 {
+				dist2 = pax*pax + pay*pay
+			} else {
+				u := (pax*dx + pay*dy) * invL2
+				if u < 0 {
+					u = 0
+				} else if u > 1 {
+					u = 1
+				}
+				ex := pax - u*dx
+				ey := pay - u*dy
+				dist2 = ex*ex + ey*ey
+			}
+			if dist2 <= hw2 {
 				dst.Pix[o], dst.Pix[o+1], dst.Pix[o+2] = col.R, col.G, col.B
 			}
+			o += 4
 		}
 	}
 }

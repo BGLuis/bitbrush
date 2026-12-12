@@ -17,12 +17,16 @@ func RenderNoiseFieldFrames(start, end noisefield.Params, opt Options, w, h int)
 	}
 
 	n := opt.frameCount()
-	frames := make([]*image.RGBA, 0, n)
+	frames := make([]*image.RGBA, n)
 
 	// Circular loop check: if angle spans 0..360 without ping-pong, avoid duplicate frame at end
 	isAngle360 := !opt.PingPong && math.Abs(math.Abs(end.AngleDeg-start.AngleDeg)-360.0) < 0.001
 
-	for i := 0; i < n; i++ {
+	renderCount := n
+	if opt.PingPong && n > 1 {
+		renderCount = (n + 1) / 2
+	}
+	for i := 0; i < renderCount; i++ {
 		var t float64
 		if opt.PingPong {
 			t = phaseAt(i, n, true)
@@ -34,7 +38,13 @@ func RenderNoiseFieldFrames(start, end noisefield.Params, opt Options, w, h int)
 
 		p := interpolateNoiseFieldParams(start, end, t)
 		frame := noisefield.Render(p, nw, nh)
-		frames = append(frames, frame)
+		frames[i] = frame
+		if opt.PingPong {
+			mirror := n - 1 - i
+			if mirror != i {
+				frames[mirror] = frame
+			}
+		}
 	}
 
 	return frames, nil

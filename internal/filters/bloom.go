@@ -24,42 +24,56 @@ func Bloom(src *image.RGBA, p Params) (*image.RGBA, error) {
 	}
 
 	// Bright pass -> its own opaque image so the blur doesn't bleed
-	// transparency in.
+	// transparency in. Reuse dst as scratch during the in-place box blur
+	// (2 buffers total instead of 4).
 	cut := threshold * 255
 	bright := image.NewRGBA(image.Rect(0, 0, w, h))
+	w4 := w * 4
 	for y := 0; y < h; y++ {
 		si := src.PixOffset(b.Min.X, b.Min.Y+y)
-		bi := bright.PixOffset(0, y)
-		for x := 0; x < w; x++ {
-			r, g, bl := src.Pix[si], src.Pix[si+1], src.Pix[si+2]
-			if luma(r, g, bl) >= cut {
-				bright.Pix[bi], bright.Pix[bi+1], bright.Pix[bi+2] = r, g, bl
+		srow := src.Pix[si : si+w4 : si+w4]
+		bi := y * bright.Stride
+		brow := bright.Pix[bi : bi+w4 : bi+w4]
+		for x := 0; x < w4; x += 4 {
+			r, g, bl := srow[x], srow[x+1], srow[x+2]
+			if 0.2126*float64(r)+0.7152*float64(g)+0.0722*float64(bl) >= cut {
+				brow[x], brow[x+1], brow[x+2] = r, g, bl
 			}
-			bright.Pix[bi+3] = 255
-			si += 4
-			bi += 4
+			brow[x+3] = 255
 		}
 	}
-	halo := boxBlur(bright, radius)
+	if radius > 0 {
+		boxBlurInto(bright, bright, dst, radius, nil)
+	}
+	halo := bright
+
+	// Precompute addFactor LUT for halo*intensity/255 clamped to [0,1].
+	var addLUT [256]float64
+	inv255 := 1.0 / 255.0
+	for i := 0; i < 256; i++ {
+		a := float64(i) * inv255 * intensity
+		if a > 1 {
+			a = 1
+		}
+		addLUT[i] = a
+	}
 
 	// screen(base, halo*intensity), alpha carried from src.
 	for y := 0; y < h; y++ {
 		si := src.PixOffset(b.Min.X, b.Min.Y+y)
-		hi := halo.PixOffset(0, y)
-		di := dst.PixOffset(0, y)
-		for x := 0; x < w; x++ {
-			for c := 0; c < 3; c++ {
-				base := float64(src.Pix[si+c]) / 255
-				add := float64(halo.Pix[hi+c]) / 255 * intensity
-				if add > 1 {
-					add = 1
-				}
-				dst.Pix[di+c] = clampU8((1 - (1-base)*(1-add)) * 255)
-			}
-			dst.Pix[di+3] = src.Pix[si+3]
-			si += 4
-			hi += 4
-			di += 4
+		srow := src.Pix[si : si+w4 : si+w4]
+		hi := y * halo.Stride
+		hrow := halo.Pix[hi : hi+w4 : hi+w4]
+		di := y * dst.Stride
+		drow := dst.Pix[di : di+w4 : di+w4]
+		for x := 0; x < w4; x += 4 {
+			ar := addLUT[hrow[x]]
+			ag := addLUT[hrow[x+1]]
+			ab := addLUT[hrow[x+2]]
+			drow[x] = clampU8((1 - (1-float64(srow[x])*inv255)*(1-ar)) * 255)
+			drow[x+1] = clampU8((1 - (1-float64(srow[x+1])*inv255)*(1-ag)) * 255)
+			drow[x+2] = clampU8((1 - (1-float64(srow[x+2])*inv255)*(1-ab)) * 255)
+			drow[x+3] = srow[x+3]
 		}
 	}
 	return dst, nil
