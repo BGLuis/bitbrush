@@ -45,7 +45,7 @@ fi
 
 if command -v tinygo &> /dev/null; then
   echo "==> Compilando WASM com TinyGo ($(tinygo version))..."
-  if tinygo build -o "$WASM_OUT" -target=wasm ./cmd/wasm; then
+  if tinygo build -no-debug -o "$WASM_OUT" -target=wasm ./cmd/wasm; then
     TINY_ROOT="$(tinygo env TINYGOROOT)"
     cp "${TINY_ROOT}/targets/wasm_exec.js" "$WASM_EXEC"
     echo "==> [SUCESSO] WASM gerado com TinyGo! Tamanho: $(du -h "$WASM_OUT" | cut -f1)"
@@ -58,7 +58,7 @@ fi
 # 3. Fallback para Go padrão se o TinyGo não completou
 if [ "$BUILD_SUCCESS" -ne 1 ]; then
   echo "==> Compilando WASM com Go padrão..."
-  GOOS=js GOARCH=wasm go build -o "$WASM_OUT" ./cmd/wasm
+  GOOS=js GOARCH=wasm go build -trimpath -ldflags="-s -w" -o "$WASM_OUT" ./cmd/wasm
   GOROOT_DIR="$(go env GOROOT)"
   if [ -f "${GOROOT_DIR}/lib/wasm/wasm_exec.js" ]; then
     cp "${GOROOT_DIR}/lib/wasm/wasm_exec.js" "$WASM_EXEC"
@@ -71,7 +71,7 @@ fi
 # 4. Compilar Frontend Svelte 5 / Vite 8
 echo "==> Instalando dependências e compilando frontend estático..."
 cd web
-npm install
+npm ci
 npm run build
 
 echo "=========================================="

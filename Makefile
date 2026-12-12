@@ -13,7 +13,7 @@ wasm:
 	fi
 
 wasm-tiny:
-	tinygo build -o $(WASM_OUT) -target=wasm ./cmd/wasm
+	tinygo build -no-debug -o $(WASM_OUT) -target=wasm ./cmd/wasm
 	@cp "$$(tinygo env TINYGOROOT)/targets/wasm_exec.js" $(WASM_EXEC)
 
 dev: wasm
