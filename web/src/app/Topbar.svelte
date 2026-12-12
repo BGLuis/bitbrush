@@ -6,6 +6,7 @@
   import { exportPNG, copyShareLink } from "./lib/actions";
 
   import { generatorStore } from "./generator/generator-store.svelte";
+  import { composeStore } from "./compose/compose-store.svelte";
 
   const IS_MAC = typeof navigator !== "undefined" && /mac/i.test(navigator.platform);
   const MOD = IS_MAC ? "⌘" : "Ctrl";
@@ -30,7 +31,10 @@
     return renderSettings(ui.settings, (next) => {
       const previewChanged = next.previewMaxDim !== ui.settings.previewMaxDim;
       ui.settings = next;
-      if (previewChanged) recomputePreview();
+      if (previewChanged) {
+        recomputePreview();
+        composeStore.recomputePreviews();
+      }
     });
   }
 

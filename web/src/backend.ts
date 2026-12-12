@@ -91,63 +91,97 @@ export interface FilterBackend {
    * they always return true.
    */
   accelerates(name: string): boolean;
+  /** Optional teardown hook invoked by resetBackend(). */
+  dispose?(): void;
 }
 
-const instances = new Map<BackendPref, Promise<FilterBackend>>();
+// Cache instantiated backends by resolved BackendKind so overlapping prefs
+// (e.g. "auto" and "cpu" both resolving to "cpu-worker") share one instance
+// instead of spawning duplicate Worker / Go-WASM runtimes.
+const byKind = new Map<BackendKind, Promise<FilterBackend>>();
+const byPref = new Map<BackendPref, Promise<FilterBackend>>();
 
 // Registered by whichever module owns each implementation, so backend.ts
 // doesn't import the Worker or WebGL code (and their bundles) unless asked.
-type Factory = () => FilterBackend;
-const factories: Partial<Record<"cpu" | "cpu-worker" | "gpu", Factory>> = {};
+// Factories may be async (e.g. dynamic import()) so non-default backends stay
+// out of the initial JS bundle until requested.
+type Factory = () => FilterBackend | Promise<FilterBackend>;
+const factories: Partial<Record<BackendKind, Factory>> = {};
 
-export function registerBackend(kind: keyof typeof factories, make: Factory): void {
+export function registerBackend(kind: BackendKind, make: Factory): void {
   factories[kind] = make;
 }
 
+function getOrCreateKind(kind: BackendKind): Promise<FilterBackend> {
+  const existing = byKind.get(kind);
+  if (existing) return existing;
+
+  const make = factories[kind];
+  if (!make) return Promise.reject(new Error(`backend "${kind}" not registered`));
+
+  const p = (async () => {
+    const backend = await make();
+    await backend.init();
+    return backend;
+  })().catch((err) => {
+    // Allow retries / fallbacks if init failed.
+    if (byKind.get(kind) === p) byKind.delete(kind);
+    throw err;
+  });
+
+  byKind.set(kind, p);
+  return p;
+}
+
 /**
- * Resolve the backend for a preference, reusing the cached backend per preference.
+ * Resolve the backend for a preference, reusing the cached backend per kind.
  * "auto" prefers the Worker (no main-thread jank), then GPU, then main-thread CPU;
  * "cpu" forces a CPU path (Worker if present); "gpu" forces GPU and throws if it isn't available.
  * Candidates are tried in order and the first whose init() succeeds wins.
  */
 export function getBackend(pref: BackendPref = "auto"): Promise<FilterBackend> {
-  const cached = instances.get(pref);
+  const cached = byPref.get(pref);
   if (cached) return cached;
 
   const p = (async () => {
     const errors: unknown[] = [];
-    for (const make of candidates(pref)) {
+    for (const kind of candidateKinds(pref)) {
       try {
-        const backend = make();
-        await backend.init();
-        return backend;
+        return await getOrCreateKind(kind);
       } catch (err) {
         errors.push(err);
       }
     }
     throw new AggregateError(errors, `no usable backend for preference "${pref}"`);
-  })();
+  })().catch((err) => {
+    if (byPref.get(pref) === p) byPref.delete(pref);
+    throw err;
+  });
 
-  instances.set(pref, p);
+  byPref.set(pref, p);
   return p;
 }
 
-function candidates(pref: BackendPref): Factory[] {
-  const cpuWorker = factories["cpu-worker"];
-  const cpu = factories["cpu"];
-  const gpu = factories["gpu"];
-  if (!cpu) throw new Error("no CPU backend registered");
+function candidateKinds(pref: BackendPref): BackendKind[] {
+  if (!factories.cpu) throw new Error("no CPU backend registered");
 
   if (pref === "gpu") {
-    if (!gpu) throw new Error("GPU backend unavailable");
-    return [gpu, cpuWorker ?? cpu];
+    if (!factories.gpu) throw new Error("GPU backend unavailable");
+    return factories["cpu-worker"] ? ["gpu", "cpu-worker", "cpu"] : ["gpu", "cpu"];
   }
-  if (pref === "cpu") return [cpuWorker ?? cpu, cpu];
+  if (pref === "cpu") {
+    return factories["cpu-worker"] ? ["cpu-worker", "cpu"] : ["cpu"];
+  }
   // auto: Worker first (no jank, covers everything), then GPU, then main thread
-  return [cpuWorker, gpu, cpu].filter((f): f is Factory => Boolean(f));
+  const order: BackendKind[] = ["cpu-worker", "gpu", "cpu"];
+  return order.filter((k) => Boolean(factories[k]));
 }
 
 /** Drop the cached backends so the next getBackend() rebuilds them. */
 export function resetBackend(): void {
-  instances.clear();
+  for (const p of byKind.values()) {
+    void p.then((b) => b.dispose?.()).catch(() => undefined);
+  }
+  byKind.clear();
+  byPref.clear();
 }

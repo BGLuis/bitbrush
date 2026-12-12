@@ -5,7 +5,7 @@
 // effect descriptors) stay where they are — this only wires them to the UI.
 
 import { effects, type EffectUI } from "../ui/controls";
-import { readStateFromURL } from "../state";
+import { readStateFromURL, onURLCommit } from "../state";
 import { readSettings, type Settings } from "../settings";
 import type { FilterParams } from "../wasm";
 import { generatorStore } from "./generator/generator-store.svelte";
@@ -40,15 +40,23 @@ if (url.compose) {
   composeStore.hydrateFromURL(url.compose);
 }
 
-export const ui = $state({
-  mode: startMode as Mode,
-  effectName: startEffect,
-  params: defaultParams(startEffect, url.effect ? url.params : undefined),
-  original: null as ImageData | null,
-  preview: null as ImageData | null,
-  settings: readSettings() as Settings,
-  /** Live query string, refreshed whenever the recipe is written to the URL. */
-  query: location.search,
+class AppUI {
+  mode = $state<Mode>(startMode as Mode);
+  effectName = $state<string>(startEffect);
+  params = $state<FilterParams>(defaultParams(startEffect, url.effect ? url.params : undefined));
+  // Binary ImageData payloads use $state.raw so Svelte never wraps pixel
+  // buffers in deep reactive proxies.
+  original = $state.raw<ImageData | null>(null);
+  preview = $state.raw<ImageData | null>(null);
+  settings = $state<Settings>(readSettings());
+  /** Live query string, refreshed whenever the recipe is committed to the URL. */
+  query = $state<string>(location.search);
+}
+
+export const ui = new AppUI();
+
+onURLCommit((search) => {
+  ui.query = search;
 });
 
 /** DOM handles a few parts need but that aren't reactive state. */
@@ -65,17 +73,19 @@ export function selectPatternTool(name: string): void {
   ui.mode = "pattern";
   generatorStore.generatorMode = "patterns";
   generatorStore.selectPattern(name);
-  generatorStore.scheduleRender();
-  generatorStore.syncAnimation();
 }
 
 export function selectGenerator(mode: "generator" | "palette"): void {
   ui.mode = mode;
-  if (mode === "generator" && generatorStore.generatorMode === "patterns") {
-    generatorStore.generatorMode = "noise";
+  if (mode === "generator") {
+    if (generatorStore.generatorMode === "patterns") {
+      generatorStore.generatorMode = "noise";
+    }
+    generatorStore.scheduleRender();
+    generatorStore.syncAnimation();
+  } else {
+    generatorStore.stopAnimation();
   }
-  generatorStore.scheduleRender();
-  generatorStore.syncAnimation();
 }
 
 export function selectCompose(): void {

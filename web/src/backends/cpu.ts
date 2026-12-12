@@ -111,4 +111,8 @@ class CpuBackend implements FilterBackend {
   }
 }
 
-registerBackend("cpu", () => new CpuBackend());
+export function createCpuBackend(): FilterBackend {
+  return new CpuBackend();
+}
+
+registerBackend("cpu", createCpuBackend);

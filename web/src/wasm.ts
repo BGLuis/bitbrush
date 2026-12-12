@@ -155,22 +155,55 @@ export interface GifOptions {
 }
 
 let ready: Promise<void> | null = null;
+let execLoaded: Promise<void> | null = null;
+
+function ensureWasmExec(): Promise<void> {
+  if (typeof Go === "function") return Promise.resolve();
+  if (!execLoaded) {
+    execLoaded = new Promise<void>((resolve, reject) => {
+      if (typeof document === "undefined") {
+        reject(new Error("wasm_exec.js not loaded — run `make wasm` first"));
+        return;
+      }
+      const s = document.createElement("script");
+      s.src = "/wasm_exec.js";
+      s.onload = () => {
+        if (typeof Go === "function") resolve();
+        else reject(new Error("wasm_exec.js loaded without defining Go"));
+      };
+      s.onerror = () => reject(new Error("failed to load /wasm_exec.js — run `make wasm` first"));
+      document.head.appendChild(s);
+    }).catch((err) => {
+      execLoaded = null;
+      throw err;
+    });
+  }
+  return execLoaded;
+}
 
 export function initWasm(url = "/main.wasm"): Promise<void> {
   if (!ready) {
     ready = (async () => {
-      if (typeof Go !== "function") {
-        throw new Error("wasm_exec.js not loaded — run `make wasm` first");
-      }
+      await ensureWasmExec();
       const go = new Go();
       const { instance } = await WebAssembly.instantiateStreaming(
         fetch(url),
         go.importObject,
       );
       void go.run(instance); // resolves only when the module exits
-    })();
+    })().catch((err) => {
+      ready = null;
+      throw err;
+    });
   }
   return ready;
+}
+
+// Go's uint8Array.New + js.CopyBytesToJS always returns a fresh JS-heap
+// Uint8Array backed by a plain ArrayBuffer, so wrapping it as a
+// Uint8ClampedArray view avoids a redundant full-frame copy.
+function asClamped(u8: Uint8Array): Uint8ClampedArray<ArrayBuffer> {
+  return new Uint8ClampedArray(u8.buffer as ArrayBuffer, u8.byteOffset, u8.byteLength);
 }
 
 export type FilterParams = Record<string, number | string | boolean>;
@@ -188,9 +221,7 @@ export function applyFilter(
     JSON.stringify(params),
   );
   if (!res.ok || !res.data) throw new Error(res.error || "filter failed");
-  // Copy into a fresh Uint8ClampedArray (plain ArrayBuffer) — ImageData
-  // rejects the ArrayBufferLike that Go's Uint8Array is typed as.
-  return new ImageData(new Uint8ClampedArray(res.data), img.width, img.height);
+  return new ImageData(asClamped(res.data), img.width, img.height);
 }
 
 // asciiText mirrors applyFilter's shape but returns plain text (the ASCII
@@ -225,7 +256,7 @@ export function renderGIF(
     JSON.stringify(options),
   );
   if (!res.ok || !res.data) throw new Error(res.error || "gif render failed");
-  return new Uint8Array(res.data);
+  return res.data;
 }
 
 // --- generators (internal/gradient, internal/noisefield) ---
@@ -233,7 +264,7 @@ export function renderGIF(
 export function renderGradient(params: GradientParams): ImageData {
   const res = bitbrushRenderGradient(JSON.stringify(params));
   if (!res.ok || !res.data) throw new Error(res.error || "gradient render failed");
-  return new ImageData(new Uint8ClampedArray(res.data), params.width, params.height);
+  return new ImageData(asClamped(res.data), params.width, params.height);
 }
 
 export function gradientCSS(params: GradientParams, options: GradientCSSOptions): string {
@@ -246,7 +277,7 @@ export function renderNoiseField(params: NoiseFieldParams, w: number, h: number)
   const safe = { ...params, seed: Math.round(params.seed || 0) };
   const res = bitbrushRenderNoiseField(JSON.stringify(safe), w, h);
   if (!res.ok || !res.data) throw new Error(res.error || "noise field render failed");
-  return new ImageData(new Uint8ClampedArray(res.data), w, h);
+  return new ImageData(asClamped(res.data), w, h);
 }
 
 export function renderNoiseFieldGIF(
@@ -282,7 +313,7 @@ export function renderGenerator(
 ): ImageData {
   const res = bitbrushRenderGenerator(name, JSON.stringify(params), w, h);
   if (!res.ok || !res.data) throw new Error(res.error || "generator render failed");
-  return new ImageData(new Uint8ClampedArray(res.data), w, h);
+  return new ImageData(asClamped(res.data), w, h);
 }
 
 // --- palette (internal/palette) ---
@@ -427,7 +458,7 @@ export function renderComposite(
   if (!res.ok || !res.data) throw new Error(res.error || "composite failed");
   const w = res.width || spec.width || base?.width || 0;
   const h = res.height || spec.height || base?.height || 0;
-  return new ImageData(new Uint8ClampedArray(res.data), w, h);
+  return new ImageData(asClamped(res.data), w, h);
 }
 
 // --- pipeline (internal/filters.Pipeline) ---
@@ -449,5 +480,5 @@ export function applyPipeline(img: ImageData, chain: PipelineStage[]): ImageData
     JSON.stringify(chain),
   );
   if (!res.ok || !res.data) throw new Error(res.error || "pipeline failed");
-  return new ImageData(new Uint8ClampedArray(res.data), img.width, img.height);
+  return new ImageData(asClamped(res.data), img.width, img.height);
 }

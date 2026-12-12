@@ -7,13 +7,14 @@
 
   function handlePointerDown(e: PointerEvent, index: number) {
     e.preventDefault();
+    if (!containerEl) return;
     const target = e.currentTarget as HTMLElement;
     target.setPointerCapture(e.pointerId);
     draggingIndex = index;
+    // Cache bounding rect at drag start to avoid forcing reflow on every pointermove.
+    const rect = containerEl.getBoundingClientRect();
 
     const move = (ev: PointerEvent) => {
-      if (!containerEl) return;
-      const rect = containerEl.getBoundingClientRect();
       const nx = clamp((ev.clientX - rect.left) / rect.width, 0.02, 0.98);
       const ny = clamp((ev.clientY - rect.top) / rect.height, 0.02, 0.98);
       generatorStore.updateSpot(index, nx, ny);
@@ -122,9 +123,7 @@
     gap: 6px;
     padding: 4px 8px;
     border-radius: 999px;
-    background: rgba(26, 24, 32, 0.88);
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
+    background: rgba(26, 24, 32, 0.94);
     border: 1px solid var(--line);
     color: var(--text);
     font-size: 10.5px;

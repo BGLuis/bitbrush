@@ -4,6 +4,7 @@
 
 import { effects } from "../../ui/controls";
 import { getBackend } from "../../backend";
+import { flushURLState } from "../../state";
 import { ui, refs, selectEffect } from "../store.svelte";
 import { generatorStore } from "../generator/generator-store.svelte";
 import { composeStore } from "../compose/compose-store.svelte";
@@ -26,6 +27,7 @@ export function cycleEffect(dir: 1 | -1): void {
 }
 
 export function copyShareLink(onStatus?: StatusFn): void {
+  flushURLState();
   void navigator.clipboard?.writeText(location.href);
   onStatus?.("Link copiado!");
   setTimeout(() => onStatus?.(null), 1400);

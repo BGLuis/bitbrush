@@ -215,7 +215,7 @@
   .sheet {
     width: 420px;
     max-width: calc(100vw - 32px);
-    max-height: calc(100vh - 64px);
+    max-height: calc(100dvh - 64px);
     overflow-y: auto;
     background: var(--s1);
     border: 1px solid var(--line);

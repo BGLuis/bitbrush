@@ -199,7 +199,8 @@ const HISTORY_LIMIT = 50;
 class ComposeStore {
   layers = $state<LayerUI[]>([newLayer("base")]);
   selected = $state(0);
-  slots = $state<ImageSlot[]>([]);
+  // $state.raw avoids deep-proxying ImageSlot objects holding ImageData payloads.
+  slots = $state.raw<ImageSlot[]>([]);
   ratio = $state("16/9");
   status = $state("");
 
@@ -238,6 +239,18 @@ class ComposeStore {
   // scheduleRender() themselves.
   #noteEdit(): void {
     if (this.#restoring) return;
+    if (this.#burstTimer !== undefined) {
+      // Mid-burst (e.g. dragging a slider): baseline was already pushed on the
+      // first tick, so just extend the settle window without deep-snapshotting
+      // and stringifying the whole layer stack on every input event.
+      clearTimeout(this.#burstTimer);
+      this.#burstTimer = setTimeout(() => {
+        this.#burstTimer = undefined;
+        this.#baseline = this.#snapshot();
+        this.#baselineKey = JSON.stringify(this.#baseline);
+      }, HISTORY_BURST_MS);
+      return;
+    }
     const snap = this.#snapshot();
     const key = JSON.stringify(snap);
     if (this.#baseline === undefined) {
@@ -247,15 +260,11 @@ class ComposeStore {
       return;
     }
     if (key === this.#baselineKey) return; // a repaint with no real change
-    if (this.#burstTimer === undefined) {
-      this.#history.push(this.#baseline);
-      if (this.#history.length > HISTORY_LIMIT) this.#history.shift();
-      this.#historyTick++;
-      this.#future = [];
-      this.#futureTick++;
-    } else {
-      clearTimeout(this.#burstTimer);
-    }
+    this.#history.push(this.#baseline);
+    if (this.#history.length > HISTORY_LIMIT) this.#history.shift();
+    this.#historyTick++;
+    this.#future = [];
+    this.#futureTick++;
     this.#burstTimer = setTimeout(() => {
       this.#burstTimer = undefined;
       this.#baseline = this.#snapshot();
@@ -264,6 +273,10 @@ class ComposeStore {
   }
 
   #applySnapshot(s: ComposeSnapshot): void {
+    if (this.#burstTimer !== undefined) {
+      clearTimeout(this.#burstTimer);
+      this.#burstTimer = undefined;
+    }
     this.#restoring = true;
     this.layers = s.layers;
     this.selected = s.selected;
@@ -322,12 +335,29 @@ class ComposeStore {
     this.scheduleRender();
   }
 
+  #pruneUnusedSlots(): void {
+    if (this.slots.length === 0) return;
+    const used = new Set<string>();
+    const scan = (ls: LayerUI[]) => {
+      for (const l of ls) {
+        if (l.slotId) used.add(l.slotId);
+      }
+    };
+    scan(this.layers);
+    if (this.#baseline) scan(this.#baseline.layers);
+    for (const s of this.#history) scan(s.layers);
+    for (const s of this.#future) scan(s.layers);
+    if (used.size === this.slots.length) return;
+    this.slots = this.slots.filter((s) => used.has(s.id));
+  }
+
   removeLayer(i: number): void {
     if (i < 0 || i >= this.layers.length) return;
     this.layers.splice(i, 1);
     if (this.layers.length === 0) this.layers.push(newLayer("base"));
     this.selected = Math.min(this.selected, this.layers.length - 1);
     this.scheduleRender();
+    this.#pruneUnusedSlots();
   }
 
   moveLayer(from: number, to: number): void {
@@ -397,6 +427,7 @@ class ComposeStore {
     fresh.chain = cur.chain;
     this.layers[i] = fresh;
     this.scheduleRender();
+    this.#pruneUnusedSlots();
   }
 
   setGenerator(i: number, name: string): void {
@@ -451,7 +482,7 @@ class ComposeStore {
       const original = imageElementToImageData(el);
       const preview = downscaleImageData(original, ui.settings.previewMaxDim);
       const slot: ImageSlot = { id: uid("img"), name: file.name, original, preview };
-      this.slots.push(slot);
+      this.slots = [...this.slots, slot];
       this.layers[idx].slotId = slot.id;
       this.status = "";
       showToast(`${original.width}×${original.height} · ${file.name}`);
@@ -472,8 +503,12 @@ class ComposeStore {
   }
 
   recomputePreviews(): void {
-    for (const s of this.slots) s.preview = downscaleImageData(s.original, ui.settings.previewMaxDim);
-    this.scheduleRender();
+    if (this.slots.length === 0) return;
+    this.slots = this.slots.map((s) => ({
+      ...s,
+      preview: downscaleImageData(s.original, ui.settings.previewMaxDim),
+    }));
+    if (ui.mode === "compose") this.scheduleRender();
   }
 
   // --- spec assembly ---
@@ -608,8 +643,7 @@ class ComposeStore {
   }
 
   updateURL(): void {
-    writeComposeStateToURL(this.toURLState());
-    ui.query = location.search;
+    writeComposeStateToURL(() => this.toURLState());
   }
 
   hydrateFromURL(state: ComposeURLState): void {

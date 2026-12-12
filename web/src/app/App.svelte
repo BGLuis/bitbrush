@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import Topbar from "./Topbar.svelte";
   import ToolRail from "./ToolRail.svelte";
   import Stage from "./Stage.svelte";
@@ -16,35 +17,42 @@
 
   // The live filter loop: any change to effect / params / preview / engine
   // rewrites the URL recipe and asks render.ts for a (coalesced) repaint.
-  // Generator and palette modes draw the canvas through their own panels.
+  // Generator and compose stores drive their own edits; wrap their entrypoints
+  // in untrack() so this $effect only reacts to mode / image / engine changes
+  // instead of subscribing to every internal field and double-rendering.
   $effect(() => {
     if (ui.mode === "filter") {
-      generatorStore.stopAnimation();
+      untrack(() => generatorStore.stopAnimation());
       const name = ui.effectName;
       const params = $state.snapshot(ui.params) as FilterParams;
       const src = ui.preview;
       const pref = ui.settings.backend;
 
       writeStateToURL(name, params);
-      ui.query = location.search;
 
       const canvas = refs.canvas;
       if (!src || !canvas) return;
       scheduleFilterRender({ canvas, name, src, params, pref });
     } else if (ui.mode === "generator" || ui.mode === "pattern") {
-      generatorStore.scheduleRender();
-      generatorStore.syncAnimation();
+      void ui.settings.backend;
+      void ui.settings.previewMaxDim;
+      untrack(() => {
+        generatorStore.scheduleRender();
+        generatorStore.syncAnimation();
+      });
     } else if (ui.mode === "compose") {
-      generatorStore.stopAnimation();
       // Layer / slot / chain edits repaint via the store's own mutators;
       // this branch covers entering compose mode and a new base image or
       // engine change. Read those so the $effect re-runs on them.
       void ui.preview;
       void ui.original;
       void ui.settings.backend;
-      composeStore.scheduleRender();
+      untrack(() => {
+        generatorStore.stopAnimation();
+        composeStore.scheduleRender();
+      });
     } else {
-      generatorStore.stopAnimation();
+      untrack(() => generatorStore.stopAnimation());
     }
   });
 </script>

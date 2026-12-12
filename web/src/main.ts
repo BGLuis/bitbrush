@@ -3,12 +3,15 @@
 
 import { mount } from "svelte";
 import "./style.css";
-import "./backends/cpu"; // main-thread CPU backend (reference / last-resort)
-import "./backends/worker"; // Web Worker backend (preferred)
-import "./backends/gpu"; // WebGL2 accelerator (opt-in via settings)
-import { getBackend } from "./backend";
+import "./backends/worker"; // Web Worker backend (preferred, loaded eagerly)
+import { getBackend, registerBackend } from "./backend";
 import App from "./app/App.svelte";
 import { ui } from "./app/store.svelte";
+
+// Lazy-load non-default backends so WebGL2 shaders and main-thread WASM
+// wrappers stay out of the initial JS bundle until actually requested.
+registerBackend("cpu", () => import("./backends/cpu").then((m) => m.createCpuBackend()));
+registerBackend("gpu", () => import("./backends/gpu").then((m) => m.createGpuBackend()));
 
 // Warm the resolved backend so the first render isn't also paying for WASM
 // instantiation.

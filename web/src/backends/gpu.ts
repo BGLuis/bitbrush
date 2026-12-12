@@ -9,21 +9,7 @@
 // error diffusion) and ASCII (glyph rasterisation). Those stay CPU by
 // design — see CLAUDE.md.
 
-import {
-  initWasm,
-  applyFilter as wasmApplyFilter,
-  applyPipeline as wasmApplyPipeline,
-  asciiText as wasmAsciiText,
-  renderGIF as wasmRenderGIF,
-  renderGradient as wasmRenderGradient,
-  gradientCSS as wasmGradientCSS,
-  renderNoiseFieldGIF as wasmRenderNoiseFieldGIF,
-  renderGenerator as wasmRenderGenerator,
-  renderComposite as wasmRenderComposite,
-  extractPalette as wasmExtractPalette,
-  genPalette as wasmGenPalette,
-} from "../wasm";
-import { registerBackend, type FilterBackend } from "../backend";
+import { getBackend, registerBackend, type FilterBackend } from "../backend";
 import { blitCanvas } from "../canvas";
 import type {
   FilterParams,
@@ -93,6 +79,7 @@ uniform int u_nspots;
 uniform float u_freq;
 uniform float u_warp;
 uniform float u_seed;
+uniform float u_flipY;
 out vec4 o_color;
 #define PI 3.14159265
 vec3 mod289(vec3 x){return x-floor(x*(1.0/289.0))*289.0;}
@@ -123,7 +110,7 @@ vec3 palette(float t){
   return linearToSrgb(c);
 }
 void main(){
-  vec2 fc=vec2(gl_FragCoord.x,u_res.y-gl_FragCoord.y); // top-left origin, matches the Go port
+  vec2 fc=vec2(gl_FragCoord.x, u_flipY > 0.5 ? gl_FragCoord.y : u_res.y-gl_FragCoord.y); // top-left origin, matches the Go port
   vec2 uv=fc/u_res;vec2 p=vec2(uv.x,1.0-uv.y);
   float aspect=u_res.x/u_res.y;float minDim=min(u_res.x,u_res.y);
   vec2 dir=vec2(sin(u_angle),-cos(u_angle));float t=u_time;
@@ -177,13 +164,33 @@ const NF_TEXTURE: Record<string, number> = {
 };
 const NF_ORGANIC = new Set(["mesh", "freeform", "flow"]);
 
-function hexToRgb01(hex: string): [number, number, number] {
-  const h = hex.replace("#", "");
+function writeHexRgb01(hex: string, dst: Float32Array, off: number): void {
+  const h = hex.charCodeAt(0) === 35 ? hex.slice(1) : hex;
   const n =
     h.length === 3
       ? parseInt(h[0] + h[0] + h[1] + h[1] + h[2] + h[2], 16)
       : parseInt(h.slice(0, 6), 16);
-  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+  dst[off] = ((n >> 16) & 255) / 255;
+  dst[off + 1] = ((n >> 8) & 255) / 255;
+  dst[off + 2] = (n & 255) / 255;
+}
+
+interface NoiseLocations {
+  res: WebGLUniformLocation | null;
+  time: WebGLUniformLocation | null;
+  type: WebGLUniformLocation | null;
+  genre: WebGLUniformLocation | null;
+  texture: WebGLUniformLocation | null;
+  angle: WebGLUniformLocation | null;
+  stops: WebGLUniformLocation | null;
+  nstops: WebGLUniformLocation | null;
+  spotCol: WebGLUniformLocation | null;
+  spotPos: WebGLUniformLocation | null;
+  nspots: WebGLUniformLocation | null;
+  freq: WebGLUniformLocation | null;
+  warp: WebGLUniformLocation | null;
+  seed: WebGLUniformLocation | null;
+  flipY: WebGLUniformLocation | null;
 }
 
 class GpuBackend implements FilterBackend {
@@ -196,14 +203,19 @@ class GpuBackend implements FilterBackend {
   #tex: WebGLTexture | null = null;
   #fbo: WebGLFramebuffer | null = null;
   #fboTex: WebGLTexture | null = null;
-  #w = 0;
-  #h = 0;
+  #canvasW = 0;
+  #canvasH = 0;
+  #fboW = 0;
+  #fboH = 0;
 
-  // Cached pixelate uniform locations (looked up once at link time, not per
-  // frame) and source-texture state so a slider drag that only changes
-  // blockSize skips the texImage2D upload + full generateMipmap entirely.
+  // Cached uniform locations (looked up once at link time, not per frame)
+  // and reusable uniform scratch buffers for 60fps noise animation.
   #pixLoc: { tex: WebGLUniformLocation | null; res: WebGLUniformLocation | null; block: WebGLUniformLocation | null } | null =
     null;
+  #noiseLoc: NoiseLocations | null = null;
+  #stopsBuf = new Float32Array(48);
+  #colBuf = new Float32Array(24);
+  #posBuf = new Float32Array(16);
   #texW = 0;
   #texH = 0;
   #lastData: Uint8ClampedArray | null = null;
@@ -211,7 +223,6 @@ class GpuBackend implements FilterBackend {
   async init(): Promise<void> {
     const canvas = document.createElement("canvas");
     const gl = canvas.getContext("webgl2", {
-      preserveDrawingBuffer: true,
       alpha: false,
       antialias: false,
       powerPreference: "high-performance",
@@ -225,10 +236,41 @@ class GpuBackend implements FilterBackend {
       res: gl.getUniformLocation(this.#pixelate, "u_resolution"),
       block: gl.getUniformLocation(this.#pixelate, "u_block"),
     };
+    const np = this.#noise;
+    this.#noiseLoc = {
+      res: gl.getUniformLocation(np, "u_res"),
+      time: gl.getUniformLocation(np, "u_time"),
+      type: gl.getUniformLocation(np, "u_type"),
+      genre: gl.getUniformLocation(np, "u_genre"),
+      texture: gl.getUniformLocation(np, "u_texture"),
+      angle: gl.getUniformLocation(np, "u_angle"),
+      stops: gl.getUniformLocation(np, "u_stops"),
+      nstops: gl.getUniformLocation(np, "u_nstops"),
+      spotCol: gl.getUniformLocation(np, "u_spotCol"),
+      spotPos: gl.getUniformLocation(np, "u_spotPos"),
+      nspots: gl.getUniformLocation(np, "u_nspots"),
+      freq: gl.getUniformLocation(np, "u_freq"),
+      warp: gl.getUniformLocation(np, "u_warp"),
+      seed: gl.getUniformLocation(np, "u_seed"),
+      flipY: gl.getUniformLocation(np, "u_flipY"),
+    };
     this.#vao = gl.createVertexArray(); // no attributes; gl_VertexID drives the quad
     this.#tex = gl.createTexture();
-    // The CPU core still handles most effects and the text export.
-    await initWasm();
+  }
+
+  // Delegate non-accelerated ops to the shared CPU backend (Worker when
+  // available) lazily on demand, avoiding a duplicate main-thread Go/WASM
+  // runtime and keeping slow CPU ops off the UI thread.
+  #cpu(): Promise<FilterBackend> {
+    return getBackend("cpu");
+  }
+
+  dispose(): void {
+    this.#lastData = null;
+    if (this.#gl) {
+      this.#gl.getExtension("WEBGL_lose_context")?.loseContext();
+      this.#gl = null;
+    }
   }
 
   accelerates(name: string): boolean {
@@ -237,15 +279,15 @@ class GpuBackend implements FilterBackend {
 
   async applyFilter(name: string, img: ImageData, params: FilterParams): Promise<ImageData> {
     if (name === "pixelate") return this.#pixelateGPU(img, params);
-    return wasmApplyFilter(name, img, params); // delegated to the CPU core
+    return (await this.#cpu()).applyFilter(name, img, params);
   }
 
   async applyPipeline(img: ImageData, chain: PipelineStage[]): Promise<ImageData> {
-    return wasmApplyPipeline(img, chain); // sequential per-pixel work: CPU core
+    return (await this.#cpu()).applyPipeline(img, chain);
   }
 
   async asciiText(img: ImageData, params: FilterParams): Promise<string> {
-    return wasmAsciiText(img, params);
+    return (await this.#cpu()).asciiText(img, params);
   }
 
   async renderGIF(
@@ -254,7 +296,7 @@ class GpuBackend implements FilterBackend {
     keyframes: GifKeyframe[],
     options: GifOptions,
   ): Promise<Uint8Array> {
-    return wasmRenderGIF(name, img, keyframes, options); // multi-frame: CPU core
+    return (await this.#cpu()).renderGIF(name, img, keyframes, options);
   }
 
   // The noise field runs on the GPU here (the point of the accelerator — a
@@ -262,11 +304,11 @@ class GpuBackend implements FilterBackend {
   // CPU core; the PNG/GIF exports also use the CPU port for engine-agnostic
   // output.
   async renderGradient(params: GradientParams): Promise<ImageData> {
-    return wasmRenderGradient(params);
+    return (await this.#cpu()).renderGradient(params);
   }
 
   async gradientCSS(params: GradientParams, options: GradientCSSOptions): Promise<string> {
-    return wasmGradientCSS(params, options);
+    return (await this.#cpu()).gradientCSS(params, options);
   }
 
   async renderNoiseField(params: NoiseFieldParams, w: number, h: number): Promise<ImageData> {
@@ -280,8 +322,8 @@ class GpuBackend implements FilterBackend {
     h: number,
   ): void {
     const gl = this.#gl!;
-    this.#resize(w, h);
-    this.#renderNoisePass(params, w, h, null);
+    this.#resizeCanvas(w, h);
+    this.#renderNoisePass(params, w, h, null, false);
     blitCanvas(targetCanvas, gl.canvas as HTMLCanvasElement);
   }
 
@@ -292,7 +334,7 @@ class GpuBackend implements FilterBackend {
     h: number,
     options: GifOptions,
   ): Promise<Uint8Array> {
-    return wasmRenderNoiseFieldGIF(start, end, w, h, options); // multi-frame: CPU core
+    return (await this.#cpu()).renderNoiseFieldGIF(start, end, w, h, options);
   }
 
   // Algorithmic generators (attractors, harmonographs, ...) have no shader
@@ -303,7 +345,7 @@ class GpuBackend implements FilterBackend {
     w: number,
     h: number,
   ): Promise<ImageData> {
-    return wasmRenderGenerator(name, params, w, h);
+    return (await this.#cpu()).renderGenerator(name, params, w, h);
   }
 
   // The layer-stack compositor orchestrates many CPU passes (filters,
@@ -313,24 +355,31 @@ class GpuBackend implements FilterBackend {
     spec: ComposeSpec,
     extras: ImageData[],
   ): Promise<ImageData> {
-    return wasmRenderComposite(base, spec, extras);
+    return (await this.#cpu()).renderComposite(base, spec, extras);
   }
 
   async extractPalette(img: ImageData, options: PaletteExtractOptions): Promise<string[]> {
-    return wasmExtractPalette(img, options);
+    return (await this.#cpu()).extractPalette(img, options);
   }
 
   async genPalette(options: PaletteHarmonyOptions): Promise<string[]> {
-    return wasmGenPalette(options);
+    return (await this.#cpu()).genPalette(options);
   }
 
-  #resize(w: number, h: number): void {
+  #resizeCanvas(w: number, h: number): void {
     const gl = this.#gl!;
-    if (w === this.#w && h === this.#h && this.#fbo) return;
-    this.#w = w;
-    this.#h = h;
+    if (w === this.#canvasW && h === this.#canvasH) return;
+    this.#canvasW = w;
+    this.#canvasH = h;
     gl.canvas.width = w;
     gl.canvas.height = h;
+  }
+
+  #ensureFbo(w: number, h: number): void {
+    const gl = this.#gl!;
+    if (w === this.#fboW && h === this.#fboH && this.#fbo) return;
+    this.#fboW = w;
+    this.#fboH = h;
 
     if (this.#fboTex) gl.deleteTexture(this.#fboTex);
     if (this.#fbo) gl.deleteFramebuffer(this.#fbo);
@@ -347,7 +396,7 @@ class GpuBackend implements FilterBackend {
   #pixelateGPU(img: ImageData, params: FilterParams): ImageData {
     const gl = this.#gl!;
     const block = Math.max(1, Math.round(Number(params.blockSize ?? 8)));
-    this.#resize(img.width, img.height);
+    this.#ensureFbo(img.width, img.height);
 
     // Re-upload the source only when it actually changed. A blockSize drag
     // reuses the same ImageData, so this skips a full RGBA upload + mipmap
@@ -373,7 +422,8 @@ class GpuBackend implements FilterBackend {
       }
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, img.width, img.height, gl.RGBA, gl.UNSIGNED_BYTE, img.data);
       gl.generateMipmap(gl.TEXTURE_2D); // mip levels ≈ progressively box-averaged
-      this.#lastData = img.data;
+      // Avoid retaining huge full-res export buffers indefinitely.
+      this.#lastData = img.data.byteLength <= 16 * 1024 * 1024 ? img.data : null;
     } else {
       gl.bindTexture(gl.TEXTURE_2D, this.#tex);
     }
@@ -394,12 +444,13 @@ class GpuBackend implements FilterBackend {
 
   #noiseGPU(params: NoiseFieldParams, w: number, h: number): ImageData {
     const gl = this.#gl!;
-    this.#resize(w, h);
-    this.#renderNoisePass(params, w, h, this.#fbo);
+    this.#ensureFbo(w, h);
+    // flipY=true renders bottom-up into #fbo so gl.readPixels returns
+    // ImageData row order directly with no CPU flipImageDataY allocation.
+    this.#renderNoisePass(params, w, h, this.#fbo, true);
     const out = new Uint8Array(w * h * 4);
     gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, out);
-    const flipped = flipImageDataY(out, w, h);
-    return new ImageData(flipped, w, h);
+    return new ImageData(new Uint8ClampedArray(out.buffer), w, h);
   }
 
   #renderNoisePass(
@@ -407,9 +458,11 @@ class GpuBackend implements FilterBackend {
     w: number,
     h: number,
     targetFbo: WebGLFramebuffer | null,
+    flipY: boolean,
   ): void {
     const gl = this.#gl!;
     const prog = this.#noise!;
+    const loc = this.#noiseLoc!;
 
     const organic = NF_ORGANIC.has(params.field);
     const scale = Math.min(100, Math.max(0, params.scale)) / 100;
@@ -418,7 +471,7 @@ class GpuBackend implements FilterBackend {
     const seedInt = Math.trunc(params.seed) || 0;
     const uSeed = (((seedInt % 100000) + 100000) % 100000) + 7.3; // matches noisefield.seedReduce
 
-    const stopsBuf = new Float32Array(48);
+    const stopsBuf = this.#stopsBuf;
     let nStops = 1;
     if (organic) {
       stopsBuf[0] = stopsBuf[1] = stopsBuf[2] = 0.5;
@@ -426,24 +479,18 @@ class GpuBackend implements FilterBackend {
       const st = params.stops.length ? params.stops : ["#808080"];
       nStops = Math.min(16, st.length);
       for (let i = 0; i < nStops; i++) {
-        const [r, g, b] = hexToRgb01(st[i]);
-        stopsBuf[i * 3] = r;
-        stopsBuf[i * 3 + 1] = g;
-        stopsBuf[i * 3 + 2] = b;
+        writeHexRgb01(st[i], stopsBuf, i * 3);
       }
     }
 
-    const colBuf = new Float32Array(24);
-    const posBuf = new Float32Array(16);
+    const colBuf = this.#colBuf;
+    const posBuf = this.#posBuf;
     let nSpots = 0;
     if (organic) {
       const sp = params.spots.length ? params.spots : [{ color: "#ffffff", x: 0.5, y: 0.5 }];
       nSpots = Math.min(8, sp.length);
       for (let i = 0; i < nSpots; i++) {
-        const [r, g, b] = hexToRgb01(sp[i].color);
-        colBuf[i * 3] = r;
-        colBuf[i * 3 + 1] = g;
-        colBuf[i * 3 + 2] = b;
+        writeHexRgb01(sp[i].color, colBuf, i * 3);
         posBuf[i * 2] = sp[i].x;
         posBuf[i * 2 + 1] = sp[i].y;
       }
@@ -453,21 +500,21 @@ class GpuBackend implements FilterBackend {
     gl.viewport(0, 0, w, h);
     gl.useProgram(prog);
     gl.bindVertexArray(this.#vao);
-    const u = (n: string) => gl.getUniformLocation(prog, n);
-    gl.uniform2f(u("u_res"), w, h);
-    gl.uniform1f(u("u_time"), params.time || 0);
-    gl.uniform1i(u("u_type"), NF_FIELD[params.field] ?? 7);
-    gl.uniform1i(u("u_genre"), NF_STYLE[params.style] ?? 6);
-    gl.uniform1i(u("u_texture"), NF_TEXTURE[params.texture] ?? 0);
-    gl.uniform1f(u("u_angle"), (params.angle * Math.PI) / 180);
-    gl.uniform3fv(u("u_stops"), stopsBuf);
-    gl.uniform1i(u("u_nstops"), Math.max(1, nStops));
-    gl.uniform3fv(u("u_spotCol"), colBuf);
-    gl.uniform2fv(u("u_spotPos"), posBuf);
-    gl.uniform1i(u("u_nspots"), nSpots);
-    gl.uniform1f(u("u_freq"), 3.2 + (0.7 - 3.2) * scale);
-    gl.uniform1f(u("u_warp"), warp);
-    gl.uniform1f(u("u_seed"), uSeed);
+    gl.uniform2f(loc.res, w, h);
+    gl.uniform1f(loc.time, params.time || 0);
+    gl.uniform1i(loc.type, NF_FIELD[params.field] ?? 7);
+    gl.uniform1i(loc.genre, NF_STYLE[params.style] ?? 6);
+    gl.uniform1i(loc.texture, NF_TEXTURE[params.texture] ?? 0);
+    gl.uniform1f(loc.angle, (params.angle * Math.PI) / 180);
+    gl.uniform3fv(loc.stops, stopsBuf);
+    gl.uniform1i(loc.nstops, Math.max(1, nStops));
+    gl.uniform3fv(loc.spotCol, colBuf);
+    gl.uniform2fv(loc.spotPos, posBuf);
+    gl.uniform1i(loc.nspots, nSpots);
+    gl.uniform1f(loc.freq, 3.2 + (0.7 - 3.2) * scale);
+    gl.uniform1f(loc.warp, warp);
+    gl.uniform1f(loc.seed, uSeed);
+    gl.uniform1f(loc.flipY, flipY ? 1.0 : 0.0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 }
@@ -498,16 +545,8 @@ function linkProgram(gl: WebGL2RenderingContext, vertSrc: string, fragSrc: strin
   return prog;
 }
 
-function flipImageDataY(data: Uint8Array, w: number, h: number): Uint8ClampedArray<ArrayBuffer> {
-  const stride = w * 4;
-  const buf = new ArrayBuffer(data.length);
-  const flipped = new Uint8ClampedArray(buf);
-  for (let y = 0; y < h; y++) {
-    const srcRow = (h - 1 - y) * stride;
-    const dstRow = y * stride;
-    flipped.set(data.subarray(srcRow, srcRow + stride), dstRow);
-  }
-  return flipped;
+export function createGpuBackend(): FilterBackend {
+  return new GpuBackend();
 }
 
-registerBackend("gpu", () => new GpuBackend());
+registerBackend("gpu", createGpuBackend);

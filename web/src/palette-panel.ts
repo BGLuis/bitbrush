@@ -134,7 +134,9 @@ export function renderPalettePanel(deps: PalettePanelDeps): PalettePanel {
   hmRule.el.addEventListener("change", syncSpread);
   syncSpread();
 
+  let harmonySeq = 0;
   const runHarmony = async () => {
+    const seq = ++harmonySeq;
     try {
       const cols = await deps.genPalette({
         base: hmBase.get(),
@@ -143,6 +145,7 @@ export function renderPalettePanel(deps: PalettePanelDeps): PalettePanel {
         wheel: hmWheel.get(),
         spread: hmSpread.get(),
       });
+      if (seq !== harmonySeq) return;
       lastHarmony = cols;
       hmSwatches.update(cols);
       hmExportActions.style.display = cols.length > 0 ? "flex" : "none";
@@ -150,8 +153,10 @@ export function renderPalettePanel(deps: PalettePanelDeps): PalettePanel {
       console.error(err);
     }
   };
-  for (const el of [hmBase.el, hmRule.el, hmN.el, hmWheel.el, hmSpread.el]) {
+  for (const el of [hmBase.el, hmN.el, hmSpread.el]) {
     el.addEventListener("input", () => void runHarmony());
+  }
+  for (const el of [hmRule.el, hmWheel.el]) {
     el.addEventListener("change", () => void runHarmony());
   }
 

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { ui } from "./store.svelte";
   import { getBackend, type BackendKind } from "../backend";
+  import { flushURLState } from "../state";
 
   const BACKEND_LABEL: Record<string, string> = {
     auto: "Automático",
@@ -25,6 +26,7 @@
   });
 
   function copyLink() {
+    flushURLState();
     void navigator.clipboard?.writeText(location.href);
     copied = true;
     setTimeout(() => (copied = false), 1200);

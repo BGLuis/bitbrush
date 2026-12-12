@@ -14,7 +14,8 @@
   let dragging = $state(false);
   let p0 = $state<Pt | null>(null);
   let p1 = $state<Pt | null>(null);
-  let poly = $state<Pt[]>([]);
+  let poly = $state.raw<Pt[]>([]);
+  let dragRect: DOMRect | null = null;
 
   function syncRect() {
     const canvas = refs.canvas;
@@ -43,7 +44,7 @@
 
   const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
   function toNorm(e: PointerEvent): Pt {
-    const r = rootEl!.getBoundingClientRect(); // == canvas rect, by construction
+    const r = dragRect ?? rootEl!.getBoundingClientRect();
     return { x: clamp01((e.clientX - r.left) / r.width), y: clamp01((e.clientY - r.top) / r.height) };
   }
   function dist(a: Pt, b: Pt): number {
@@ -52,6 +53,7 @@
 
   function onDown(e: PointerEvent) {
     rootEl!.setPointerCapture(e.pointerId);
+    dragRect = rootEl!.getBoundingClientRect();
     const pt = toNorm(e);
     dragging = true;
     if (selectionStore.tool === "polygon") poly = [pt];
@@ -73,6 +75,7 @@
   function onUp(e: PointerEvent) {
     if (!dragging) return;
     dragging = false;
+    dragRect = null;
     try {
       rootEl!.releasePointerCapture(e.pointerId);
     } catch {
@@ -83,6 +86,7 @@
 
   function reset() {
     dragging = false;
+    dragRect = null;
     p0 = null;
     p1 = null;
     poly = [];
@@ -92,14 +96,7 @@
   function commit() {
     let mask: MaskParams | null = null;
     if (selectionStore.tool === "polygon") {
-      let eps = 0.004;
-      let pts = simplifyPolygon(poly, eps, MAX_POLYGON_POINTS);
-      let tries = 0;
-      while (pts.length > MAX_POLYGON_POINTS && tries < 8) {
-        eps *= 1.5;
-        pts = simplifyPolygon(poly, eps, MAX_POLYGON_POINTS);
-        tries++;
-      }
+      const pts = simplifyPolygon(poly, 0.004, MAX_POLYGON_POINTS);
       if (pts.length >= 3) mask = { kind: "polygon", points: pts, feather: 0, invert: false };
     } else if (p0 && p1) {
       const x = Math.min(p0.x, p1.x);

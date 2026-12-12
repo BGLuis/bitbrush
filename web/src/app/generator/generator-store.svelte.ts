@@ -79,22 +79,33 @@ class GeneratorStore {
   #patternClock = 0;
   #lastTime = 0;
   #rafId = 0;
+  #animGen = 0;
+  #renderRafId = 0;
+  #debounceTimer: ReturnType<typeof setTimeout> | undefined;
   #pending = false;
   #inFlight = false;
   #queuedRender = false;
   #drawSeq = 0;
   #statusTimer = 0;
 
+  #isModeActive(): boolean {
+    return ui.mode === "generator" || ui.mode === "pattern";
+  }
+
+  #canAnimate(): boolean {
+    if (!this.#isModeActive()) return false;
+    return (
+      (this.generatorMode === "noise" && this.isOrganic) ||
+      (this.generatorMode === "patterns" && this.patternHasTime)
+    );
+  }
+
   constructor() {
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", () => {
         if (document.hidden) {
           this.stopAnimation();
-        } else if (
-          this.animate &&
-          ((this.isOrganic && this.generatorMode === "noise") ||
-            (this.patternHasTime && this.generatorMode === "patterns"))
-        ) {
+        } else if (this.animate && this.#canAnimate()) {
           this.startAnimation();
         }
       });
@@ -134,30 +145,32 @@ class GeneratorStore {
   }
 
   updateURL() {
-    if (ui.mode !== "generator" && ui.mode !== "pattern") return;
-    if (this.generatorMode === "patterns" || ui.mode === "pattern") {
-      writeGeneratorStateToURL({
-        tool: "patterns",
-        pattern: this.selectedPattern,
-        ratio: this.ratio,
-        patternParams: this.patternParams[this.selectedPattern],
-      });
-    } else if (this.generatorMode === "noise") {
-      writeGeneratorStateToURL({
-        tool: "noise",
-        field: this.field,
-        style: this.style,
-        texture: this.texture,
-        angle: this.direction,
-        scale: this.scale,
-        distortion: this.distortion,
-        seed: this.seed,
-        ratio: this.ratio,
-        colors: this.colors,
-        spots: this.spots,
-      });
-    } else {
-      writeGeneratorStateToURL({
+    if (!this.#isModeActive()) return;
+    writeGeneratorStateToURL(() => {
+      if (this.generatorMode === "patterns" || ui.mode === "pattern") {
+        return {
+          tool: "patterns",
+          pattern: this.selectedPattern,
+          ratio: this.ratio,
+          patternParams: this.patternParams[this.selectedPattern],
+        };
+      }
+      if (this.generatorMode === "noise") {
+        return {
+          tool: "noise",
+          field: this.field,
+          style: this.style,
+          texture: this.texture,
+          angle: this.direction,
+          scale: this.scale,
+          distortion: this.distortion,
+          seed: this.seed,
+          ratio: this.ratio,
+          colors: this.colors,
+          spots: this.spots,
+        };
+      }
+      return {
         tool: "multistop",
         space: this.msSpace,
         hue: this.msHue,
@@ -165,9 +178,8 @@ class GeneratorStore {
         kind: this.msKind,
         angle: this.msAngle,
         stops: this.msStops,
-      });
-    }
-    ui.query = location.search;
+      };
+    });
   }
 
   // Derived properties
@@ -412,17 +424,17 @@ class GeneratorStore {
   }
 
   startAnimation() {
-    const canAnimate =
-      (this.generatorMode === "noise" && this.isOrganic) ||
-      (this.generatorMode === "patterns" && this.patternHasTime);
-    if (this.#rafId || !this.animate || !canAnimate) return;
+    if (this.#rafId || !this.animate || !this.#canAnimate()) return;
+    const gen = ++this.#animGen;
     this.#lastTime = performance.now();
     const frame = async (now: number) => {
       this.#rafId = 0;
-      const canLoop =
-        (this.generatorMode === "noise" && this.isOrganic) ||
-        (this.generatorMode === "patterns" && this.patternHasTime);
-      if (!this.animate || !canLoop || (typeof document !== "undefined" && document.hidden)) {
+      if (
+        gen !== this.#animGen ||
+        !this.animate ||
+        !this.#canAnimate() ||
+        (typeof document !== "undefined" && document.hidden)
+      ) {
         return;
       }
       const delta = Math.min(0.1, (now - this.#lastTime) / 1000);
@@ -434,10 +446,12 @@ class GeneratorStore {
       if (!this.#inFlight) {
         await this.renderFrame();
       }
-      const stillActive =
-        (this.generatorMode === "noise" && this.isOrganic) ||
-        (this.generatorMode === "patterns" && this.patternHasTime);
-      if (this.animate && stillActive && !(typeof document !== "undefined" && document.hidden)) {
+      if (
+        gen === this.#animGen &&
+        this.animate &&
+        this.#canAnimate() &&
+        !(typeof document !== "undefined" && document.hidden)
+      ) {
         this.#rafId = requestAnimationFrame(frame);
       }
     };
@@ -445,17 +459,26 @@ class GeneratorStore {
   }
 
   stopAnimation() {
+    this.#animGen++;
     if (this.#rafId) {
       cancelAnimationFrame(this.#rafId);
       this.#rafId = 0;
     }
+    if (this.#renderRafId) {
+      cancelAnimationFrame(this.#renderRafId);
+      this.#renderRafId = 0;
+      this.#pending = false;
+    }
+    if (this.#debounceTimer !== undefined) {
+      clearTimeout(this.#debounceTimer);
+      this.#debounceTimer = undefined;
+      this.#pending = false;
+    }
+    this.#queuedRender = false;
   }
 
   syncAnimation() {
-    const canAnimate =
-      (this.generatorMode === "noise" && this.isOrganic) ||
-      (this.generatorMode === "patterns" && this.patternHasTime);
-    if (this.animate && canAnimate) {
+    if (this.animate && this.#canAnimate()) {
       this.startAnimation();
     } else {
       this.stopAnimation();
@@ -463,16 +486,32 @@ class GeneratorStore {
   }
 
   scheduleRender() {
+    if (!this.#isModeActive()) return;
     this.updateURL();
     if (this.#inFlight) {
       this.#queuedRender = true;
       return;
     }
+    // Debounce heavy CPU pattern renders (attractor/flame/reaction-diffusion)
+    // by 50ms like filter/compose; keep instant rAF for WebGL2 noise previews.
+    if (this.generatorMode === "patterns") {
+      if (this.#debounceTimer !== undefined) clearTimeout(this.#debounceTimer);
+      this.#pending = true;
+      this.#debounceTimer = setTimeout(() => {
+        this.#debounceTimer = undefined;
+        this.#pending = false;
+        if (!this.#inFlight && this.#isModeActive()) {
+          void this.renderFrame();
+        }
+      }, 50);
+      return;
+    }
     if (this.#pending) return;
     this.#pending = true;
-    requestAnimationFrame(() => {
+    this.#renderRafId = requestAnimationFrame(() => {
+      this.#renderRafId = 0;
       this.#pending = false;
-      if (!this.#inFlight) {
+      if (!this.#inFlight && this.#isModeActive()) {
         void this.renderFrame();
       }
     });
@@ -514,6 +553,7 @@ class GeneratorStore {
   }
 
   async renderFrame(): Promise<void> {
+    if (!this.#isModeActive()) return;
     if (this.#inFlight) {
       this.#queuedRender = true;
       return;
@@ -522,14 +562,6 @@ class GeneratorStore {
     this.#queuedRender = false;
     const seq = ++this.#drawSeq;
     try {
-      // Prioritize WebGL2 (GPU) in "auto" mode for noisefield rendering when available
-      const pref = ui.settings.backend === "auto" ? "gpu" : ui.settings.backend;
-      let backend;
-      try {
-        backend = await getBackend(pref);
-      } catch {
-        backend = await getBackend("auto");
-      }
       const canvas = refs.canvas;
       if (!canvas) return;
 
@@ -540,26 +572,33 @@ class GeneratorStore {
         if (this.animate && this.patternHasTime && "time" in params) {
           params.time = Number(((params.time ?? 0) + this.#patternClock).toFixed(3));
         }
-        // Run pattern calculations on the background worker pool to keep the UI thread 100% free
-        const workerBackend = await getBackend("cpu").catch(() => backend);
-        const img = await workerBackend.renderGenerator(
+        // Patterns run on CPU/Worker; skip initializing WebGL2 when not needed.
+        const pref = ui.settings.backend === "gpu" ? "cpu" : ui.settings.backend;
+        const backend = await getBackend(pref);
+        const img = await backend.renderGenerator(
           this.selectedPattern,
           params,
           w,
           h,
         );
-        if (seq !== this.#drawSeq) return;
+        if (seq !== this.#drawSeq || !this.#isModeActive()) return;
         putImageData(canvas, img);
       } else if (this.generatorMode === "noise") {
+        // Prioritize WebGL2 (GPU) in "auto" mode for smooth animated noisefield previews.
+        const pref = ui.settings.backend === "auto" ? "gpu" : ui.settings.backend;
+        const backend = await getBackend(pref).catch(() => getBackend("auto"));
+        if (!this.#isModeActive()) return;
         const { w, h } = this.previewDimensions;
         if (backend.renderNoiseFieldToCanvas) {
           backend.renderNoiseFieldToCanvas(canvas, this.getNoiseParams(), w, h);
         } else {
           const img = await backend.renderNoiseField(this.getNoiseParams(), w, h);
-          if (seq !== this.#drawSeq) return;
+          if (seq !== this.#drawSeq || !this.#isModeActive()) return;
           putImageData(canvas, img);
         }
       } else {
+        const pref = ui.settings.backend === "gpu" ? "cpu" : ui.settings.backend;
+        const backend = await getBackend(pref);
         const { w, h } = this.previewDimensions;
         const p = this.getGradientParams(w, h);
         const [img, css] = await Promise.all([
@@ -575,7 +614,7 @@ class GeneratorStore {
             })
             .catch((e) => `/* ${String(e)} */`),
         ]);
-        if (seq !== this.#drawSeq) return;
+        if (seq !== this.#drawSeq || !this.#isModeActive()) return;
         putImageData(canvas, img);
         this.msCSS = css;
       }
@@ -583,7 +622,7 @@ class GeneratorStore {
       console.error("Generator render error:", err);
     } finally {
       this.#inFlight = false;
-      if (this.#queuedRender) {
+      if (this.#queuedRender && this.#isModeActive()) {
         this.#queuedRender = false;
         void this.renderFrame();
       }

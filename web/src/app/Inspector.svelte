@@ -1,16 +1,24 @@
 <script lang="ts">
   import { ui, effectByName, resetParams } from "./store.svelte";
   import ParamControls from "./ParamControls.svelte";
-  import GeneratorPanel from "./generator/GeneratorPanel.svelte";
-  import PatternPanel from "./generator/PatternPanel.svelte";
-  import ComposePanel from "./compose/ComposePanel.svelte";
   import { generatorStore } from "./generator/generator-store.svelte";
   import { panel } from "./lib/panel";
-  import { makePalettePanel } from "./lib/wrapped";
 
   const title = $derived(
     ui.mode === "filter" ? (effectByName(ui.effectName)?.title ?? "Parâmetros") : "",
   );
+
+  // Cache dynamic imports so switching back to an already-visited mode
+  // mounts synchronously without re-triggering an async boundary.
+  let generatorMod: Promise<typeof import("./generator/GeneratorPanel.svelte")> | null = null;
+  let patternMod: Promise<typeof import("./generator/PatternPanel.svelte")> | null = null;
+  let composeMod: Promise<typeof import("./compose/ComposePanel.svelte")> | null = null;
+  let paletteMod: Promise<typeof import("./lib/wrapped")> | null = null;
+
+  const loadGenerator = () => (generatorMod ??= import("./generator/GeneratorPanel.svelte"));
+  const loadPattern = () => (patternMod ??= import("./generator/PatternPanel.svelte"));
+  const loadCompose = () => (composeMod ??= import("./compose/ComposePanel.svelte"));
+  const loadPalette = () => (paletteMod ??= import("./lib/wrapped"));
 </script>
 
 <aside class="insp">
@@ -28,20 +36,28 @@
     <div class="hd">
       <h3>{generatorStore.currentPatternUI.title}</h3>
     </div>
-    <PatternPanel />
+    {#await loadPattern() then { default: PatternPanel }}
+      <PatternPanel />
+    {/await}
   {:else if ui.mode === "generator"}
     <div class="hd">
       <h3>Gradiente + Ruído</h3>
     </div>
-    <GeneratorPanel />
+    {#await loadGenerator() then { default: GeneratorPanel }}
+      <GeneratorPanel />
+    {/await}
   {:else if ui.mode === "compose"}
     <div class="hd">
       <h3>Compor</h3>
     </div>
-    <ComposePanel />
+    {#await loadCompose() then { default: ComposePanel }}
+      <ComposePanel />
+    {/await}
   {:else}
     <div class="hd"><h3>Paleta</h3></div>
-    <div class="wrapped" use:panel={makePalettePanel}></div>
+    {#await loadPalette() then { makePalettePanel }}
+      <div class="wrapped" use:panel={makePalettePanel}></div>
+    {/await}
   {/if}
 </aside>
 

@@ -1,14 +1,18 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { ui, refs, effectByName } from "./store.svelte";
-  import GifPanel from "./gif/GifPanel.svelte";
   import { openFilePicker } from "./lib/image";
   import { generatorStore } from "./generator/generator-store.svelte";
   import { composeStore } from "./compose/compose-store.svelte";
-  import CanvasSpotsOverlay from "./generator/CanvasSpotsOverlay.svelte";
-  import SelectionOverlay from "./compose/SelectionOverlay.svelte";
   import { selectionStore } from "./compose/selection-store.svelte";
   import { viewState, zoomFit, zoomActual, nudgeZoom } from "./lib/view.svelte";
+
+  let spotsMod: Promise<typeof import("./generator/CanvasSpotsOverlay.svelte")> | null = null;
+  let selectionMod: Promise<typeof import("./compose/SelectionOverlay.svelte")> | null = null;
+  let gifMod: Promise<typeof import("./gif/GifPanel.svelte")> | null = null;
+  const loadSpots = () => (spotsMod ??= import("./generator/CanvasSpotsOverlay.svelte"));
+  const loadSelection = () => (selectionMod ??= import("./compose/SelectionOverlay.svelte"));
+  const loadGif = () => (gifMod ??= import("./gif/GifPanel.svelte"));
 
   let canvasEl: HTMLCanvasElement;
   let viewportEl: HTMLDivElement | undefined = $state();
@@ -133,10 +137,14 @@
     >
       <canvas bind:this={canvasEl}></canvas>
       {#if ui.mode === "generator" && generatorStore.generatorMode === "noise" && generatorStore.isOrganic}
-        <CanvasSpotsOverlay />
+        {#await loadSpots() then { default: CanvasSpotsOverlay }}
+          <CanvasSpotsOverlay />
+        {/await}
       {/if}
       {#if ui.mode === "compose" && selectionStore.active}
-        <SelectionOverlay />
+        {#await loadSelection() then { default: SelectionOverlay }}
+          <SelectionOverlay />
+        {/await}
       {/if}
     </div>
     {#if showEmpty}
@@ -149,7 +157,9 @@
 
   {#if ui.mode === "filter" || ui.mode === "generator"}
     <div class="giframe">
-      <GifPanel />
+      {#await loadGif() then { default: GifPanel }}
+        <GifPanel />
+      {/await}
     </div>
   {/if}
 </section>
@@ -201,7 +211,7 @@
     font-size: 12px;
     font-family: inherit;
     cursor: pointer;
-    transition: all 0.15s ease;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
     user-select: none;
   }
   .play-toggle-btn:hover {
@@ -302,7 +312,7 @@
   }
   .canvas-frame.generator-mode {
     aspect-ratio: var(--ar, 16/9);
-    width: min(100%, calc(68vh * var(--arn, 1.7778)));
+    width: min(100%, calc(68dvh * var(--arn, 1.7778)));
     max-height: 100%;
   }
   .canvas-frame.hidden {

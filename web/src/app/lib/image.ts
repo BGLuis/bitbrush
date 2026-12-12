@@ -2,7 +2,7 @@
 // <input type=file> is created lazily so any control (topbar button, empty-
 // state button) can call openFilePicker().
 
-import { loadImageFile, drawImageToCanvas } from "../../canvas";
+import { loadImageFile, imageElementToImageData, putImageData } from "../../canvas";
 import { downscaleImageData } from "../../preview";
 import { ui, refs } from "../store.svelte";
 import { showToast } from "./toast.svelte";
@@ -39,10 +39,16 @@ export async function loadFile(file: File): Promise<void> {
   }
   try {
     const img = await loadImageFile(file);
-    const canvas = refs.canvas;
-    if (!canvas) return;
-    ui.original = drawImageToCanvas(canvas, img);
-    ui.preview = downscaleImageElement(img, ui.settings.previewMaxDim);
+    // Rasterise via an offscreen canvas so refs.canvas is never locked into a
+    // software backing store by { willReadFrequently: true } (which would turn
+    // 60fps WebGL blitCanvas calls into synchronous GPU->CPU readbacks).
+    const original = imageElementToImageData(img);
+    const preview = downscaleImageElement(img, ui.settings.previewMaxDim, original);
+    ui.original = original;
+    ui.preview = preview;
+    if (ui.mode === "palette" && refs.canvas) {
+      putImageData(refs.canvas, preview);
+    }
     zoomFit();
     showToast(`${img.naturalWidth}×${img.naturalHeight} · ${file.name}`);
   } catch (err) {
@@ -51,16 +57,10 @@ export async function loadFile(file: File): Promise<void> {
   }
 }
 
-function downscaleImageElement(img: HTMLImageElement, maxDim: number): ImageData {
+function downscaleImageElement(img: HTMLImageElement, maxDim: number, original: ImageData): ImageData {
   const longest = Math.max(img.naturalWidth, img.naturalHeight);
   if (!Number.isFinite(maxDim) || maxDim <= 0 || longest <= maxDim) {
-    const c = document.createElement("canvas");
-    c.width = img.naturalWidth;
-    c.height = img.naturalHeight;
-    const ctx = c.getContext("2d", { willReadFrequently: true });
-    if (!ctx) throw new Error("2d context unavailable");
-    ctx.drawImage(img, 0, 0);
-    return ctx.getImageData(0, 0, c.width, c.height);
+    return original;
   }
   const scale = maxDim / longest;
   const w = Math.max(1, Math.round(img.naturalWidth * scale));

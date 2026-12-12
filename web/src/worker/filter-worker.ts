@@ -24,6 +24,12 @@ function ensureWasm() {
   return wasmReady;
 }
 
+// Single-slot caches for interactive previews so slider drags don't re-slice
+// and re-transfer unchanged source RGBA buffers from the main thread.
+let cachedSrc = null;
+let cachedComposeBase = null;
+let cachedComposeExtras = null;
+
 self.onmessage = async (e) => {
   const req = e.data;
   try {
@@ -64,12 +70,42 @@ self.onmessage = async (e) => {
       return;
     }
     if (req.op === "composite") {
-      const base = req.base ? new Uint8Array(req.base) : null;
-      const extras =
-        req.extras && req.extrasByteLength
-          ? new Uint8Array(req.extras, 0, req.extrasByteLength)
-          : new Uint8Array(0);
-      const r = bitbrushRenderComposite(base, req.baseWidth, req.baseHeight, req.spec, extras, req.dims);
+      let base = null;
+      let baseWidth = 0;
+      let baseHeight = 0;
+      if (req.base) {
+        base = new Uint8Array(req.base);
+        baseWidth = req.baseWidth;
+        baseHeight = req.baseHeight;
+        if (req.baseCache) {
+          cachedComposeBase = { id: req.baseId, bytes: base, width: baseWidth, height: baseHeight };
+        }
+      } else if (req.baseId) {
+        if (!cachedComposeBase || cachedComposeBase.id !== req.baseId) {
+          throw new Error("missing cached compose base image");
+        }
+        base = cachedComposeBase.bytes;
+        baseWidth = cachedComposeBase.width;
+        baseHeight = cachedComposeBase.height;
+      }
+
+      let extras = new Uint8Array(0);
+      let dims = "[]";
+      if (req.extras) {
+        extras = req.extrasByteLength ? new Uint8Array(req.extras, 0, req.extrasByteLength) : new Uint8Array(0);
+        dims = req.dims;
+        if (req.extrasCache) {
+          cachedComposeExtras = { key: req.extrasKey, bytes: extras, dims };
+        }
+      } else if (req.extrasKey) {
+        if (!cachedComposeExtras || cachedComposeExtras.key !== req.extrasKey) {
+          throw new Error("missing cached compose extra images");
+        }
+        extras = cachedComposeExtras.bytes;
+        dims = cachedComposeExtras.dims;
+      }
+
+      const r = bitbrushRenderComposite(base, baseWidth, baseHeight, req.spec, extras, dims);
       if (!r.ok || !r.data) throw new Error(r.error || "composite failed");
       self.postMessage({ id: req.id, ok: true, buf: r.data.buffer, width: r.width, height: r.height }, [r.data.buffer]);
       return;
@@ -87,43 +123,60 @@ self.onmessage = async (e) => {
       return;
     }
 
-    const bytes = new Uint8Array(req.buf);
+    let bytes;
+    let width;
+    let height;
+    if (req.buf) {
+      bytes = new Uint8Array(req.buf);
+      width = req.width;
+      height = req.height;
+      if (req.cache) {
+        cachedSrc = { id: req.imgId, bytes, width, height };
+      }
+    } else {
+      if (!cachedSrc || cachedSrc.id !== req.imgId) {
+        throw new Error("missing cached source image");
+      }
+      bytes = cachedSrc.bytes;
+      width = cachedSrc.width;
+      height = cachedSrc.height;
+    }
 
     if (req.op === "extractPalette") {
-      const r = bitbrushExtractPalette(bytes, req.width, req.height, req.options);
+      const r = bitbrushExtractPalette(bytes, width, height, req.options);
       if (!r.ok) throw new Error(r.error || "palette extract failed");
       self.postMessage({ id: req.id, ok: true, colors: r.colors });
       return;
     }
 
     if (req.op === "ascii") {
-      const r = bitbrushAsciiText(bytes, req.width, req.height, req.params);
+      const r = bitbrushAsciiText(bytes, width, height, req.params);
       if (!r.ok) throw new Error(r.error || "ascii text failed");
       self.postMessage({ id: req.id, ok: true, text: r.text });
       return;
     }
 
     if (req.op === "gif") {
-      const r = bitbrushRenderGIF(req.name, bytes, req.width, req.height, req.keyframes, req.options);
+      const r = bitbrushRenderGIF(req.name, bytes, width, height, req.keyframes, req.options);
       if (!r.ok || !r.data) throw new Error(r.error || "gif render failed");
       self.postMessage({ id: req.id, ok: true, buf: r.data.buffer }, [r.data.buffer]);
       return;
     }
 
     if (req.op === "pipeline") {
-      const r = bitbrushApplyPipeline(bytes, req.width, req.height, req.chain);
+      const r = bitbrushApplyPipeline(bytes, width, height, req.chain);
       if (!r.ok || !r.data) throw new Error(r.error || "pipeline failed");
       self.postMessage(
-        { id: req.id, ok: true, buf: r.data.buffer, width: req.width, height: req.height },
+        { id: req.id, ok: true, buf: r.data.buffer, width, height },
         [r.data.buffer],
       );
       return;
     }
 
-    const r = bitbrushApplyFilter(req.name, bytes, req.width, req.height, req.params);
+    const r = bitbrushApplyFilter(req.name, bytes, width, height, req.params);
     if (!r.ok || !r.data) throw new Error(r.error || "filter failed");
     self.postMessage(
-      { id: req.id, ok: true, buf: r.data.buffer, width: req.width, height: req.height },
+      { id: req.id, ok: true, buf: r.data.buffer, width, height },
       [r.data.buffer],
     );
   } catch (err) {

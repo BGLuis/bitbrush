@@ -190,23 +190,34 @@ export function readStateFromURL(): URLState {
 }
 
 let replaceStateTimer: number | undefined;
-let pendingURL: string | null = null;
+let pendingBuild: (() => string) | null = null;
+let onCommitListener: ((search: string) => void) | null = null;
+
+/** Subscribe to committed URL updates (after the 300ms debounce or flush). */
+export function onURLCommit(fn: ((search: string) => void) | null): void {
+  onCommitListener = fn;
+}
 
 export function flushURLState(): void {
   if (replaceStateTimer !== undefined) {
     clearTimeout(replaceStateTimer);
     replaceStateTimer = undefined;
   }
-  if (pendingURL !== null && typeof history !== "undefined") {
-    try {
-      history.replaceState(null, "", pendingURL);
-    } catch {}
-    pendingURL = null;
+  if (pendingBuild !== null) {
+    const build = pendingBuild;
+    pendingBuild = null;
+    const url = build();
+    if (typeof history !== "undefined") {
+      try {
+        history.replaceState(null, "", url);
+      } catch {}
+    }
+    onCommitListener?.(location.search);
   }
 }
 
-function debouncedReplaceState(url: string, immediate = false): void {
-  pendingURL = url;
+function debouncedReplaceState(buildURL: () => string, immediate = false): void {
+  pendingBuild = buildURL;
   if (immediate) {
     flushURLState();
     return;
@@ -221,72 +232,78 @@ function debouncedReplaceState(url: string, immediate = false): void {
 
 // Writes active filter and params to URL query string
 export function writeStateToURL(effect: string, params: FilterParams, immediate = false): void {
-  const q = new URLSearchParams();
-  q.set(EFFECT_KEY, effect);
-  for (const [key, value] of Object.entries(params)) {
-    q.set(PARAM_PREFIX + key, String(value));
-  }
-  const url = `${location.pathname}?${q.toString()}${location.hash}`;
-  debouncedReplaceState(url, immediate);
+  debouncedReplaceState(() => {
+    const q = new URLSearchParams();
+    q.set(EFFECT_KEY, effect);
+    for (const [key, value] of Object.entries(params)) {
+      q.set(PARAM_PREFIX + key, String(value));
+    }
+    return `${location.pathname}?${q.toString()}${location.hash}`;
+  }, immediate);
 }
 
 // Writes active generator state to URL query string
-export function writeGeneratorStateToURL(state: GeneratorURLState, immediate = false): void {
-  const q = new URLSearchParams();
+export function writeGeneratorStateToURL(
+  stateOrFn: GeneratorURLState | (() => GeneratorURLState),
+  immediate = false,
+): void {
+  debouncedReplaceState(() => {
+    const state = typeof stateOrFn === "function" ? stateOrFn() : stateOrFn;
+    const q = new URLSearchParams();
 
-  if (state.tool === "patterns") {
-    q.set(MODE_KEY, "pattern");
-    if (state.pattern) q.set("pattern", state.pattern);
-    if (state.ratio) q.set("ar", state.ratio);
-    if (state.patternParams) {
-      for (const [key, value] of Object.entries(state.patternParams)) {
-        if (value !== undefined && value !== null && value !== "") {
-          q.set(PARAM_PREFIX + key, String(value));
+    if (state.tool === "patterns") {
+      q.set(MODE_KEY, "pattern");
+      if (state.pattern) q.set("pattern", state.pattern);
+      if (state.ratio) q.set("ar", state.ratio);
+      if (state.patternParams) {
+        for (const [key, value] of Object.entries(state.patternParams)) {
+          if (value !== undefined && value !== null && value !== "") {
+            q.set(PARAM_PREFIX + key, String(value));
+          }
+        }
+      }
+    } else {
+      q.set(MODE_KEY, "generator");
+      q.set("tool", state.tool);
+      if (state.tool === "noise") {
+        if (state.field) q.set("field", state.field);
+        if (state.style) q.set("style", state.style);
+        if (state.texture) q.set("tex", state.texture);
+        if (state.angle !== undefined) q.set("deg", String(Math.round(state.angle)));
+        if (state.scale !== undefined) q.set("scale", String(Math.round(state.scale)));
+        if (state.distortion !== undefined) q.set("dist", String(Math.round(state.distortion)));
+        if (state.seed !== undefined) q.set("seed", String(state.seed));
+        if (state.ratio) q.set("ar", state.ratio);
+        if (state.colors && state.colors.length) {
+          q.set("cols", state.colors.map((c) => c.replace("#", "")).join(","));
+        }
+        if (state.spots && state.spots.length) {
+          q.set(
+            "spots",
+            state.spots
+              .map(([x, y]) => `${Number(x.toFixed(3))}@${Number(y.toFixed(3))}`)
+              .join(","),
+          );
+        }
+      } else {
+        if (state.space) q.set("space", state.space);
+        if (state.hue) q.set("hue", state.hue);
+        if (state.easing) q.set("ease", state.easing);
+        if (state.kind) q.set("kind", state.kind);
+        if (state.angle !== undefined) q.set("deg", String(Math.round(state.angle)));
+        if (state.stops && state.stops.length) {
+          q.set(
+            "stops",
+            state.stops
+              .map((s) => `${s.color.replace("#", "")}@${s.pos}`)
+              .join(","),
+          );
         }
       }
     }
-  } else {
-    q.set(MODE_KEY, "generator");
-    q.set("tool", state.tool);
-    if (state.tool === "noise") {
-    if (state.field) q.set("field", state.field);
-    if (state.style) q.set("style", state.style);
-    if (state.texture) q.set("tex", state.texture);
-    if (state.angle !== undefined) q.set("deg", String(Math.round(state.angle)));
-    if (state.scale !== undefined) q.set("scale", String(Math.round(state.scale)));
-    if (state.distortion !== undefined) q.set("dist", String(Math.round(state.distortion)));
-    if (state.seed !== undefined) q.set("seed", String(state.seed));
-    if (state.ratio) q.set("ar", state.ratio);
-    if (state.colors && state.colors.length) {
-      q.set("cols", state.colors.map((c) => c.replace("#", "")).join(","));
-    }
-    if (state.spots && state.spots.length) {
-      q.set(
-        "spots",
-        state.spots
-          .map(([x, y]) => `${Number(x.toFixed(3))}@${Number(y.toFixed(3))}`)
-          .join(","),
-      );
-    }
-  } else {
-    if (state.space) q.set("space", state.space);
-    if (state.hue) q.set("hue", state.hue);
-    if (state.easing) q.set("ease", state.easing);
-    if (state.kind) q.set("kind", state.kind);
-    if (state.angle !== undefined) q.set("deg", String(Math.round(state.angle)));
-    if (state.stops && state.stops.length) {
-      q.set(
-        "stops",
-        state.stops
-          .map((s) => `${s.color.replace("#", "")}@${s.pos}`)
-          .join(","),
-      );
-    }
-  }
-}
 
-  const url = `${location.pathname}?${q.toString()}${location.hash}`;
-  debouncedReplaceState(url, immediate);
+    return `${location.pathname}?${q.toString()}${location.hash}`;
+  }, immediate);
 }
 
 // Writes the "Compor" layer stack to the URL as one compact `cs=` param
@@ -294,31 +311,36 @@ export function writeGeneratorStateToURL(state: GeneratorURLState, immediate = f
 // chains). Default-valued keys are omitted to keep the recipe short.
 // Uploaded-image bytes never travel: an "img" layer round-trips its recipe
 // (blend / opacity / fit / chain) but comes back needing a re-drop.
-export function writeComposeStateToURL(state: ComposeURLState, immediate = false): void {
-  const q = new URLSearchParams();
-  q.set(MODE_KEY, "compose");
-  if (state.ratio) q.set("ar", state.ratio);
+export function writeComposeStateToURL(
+  stateOrFn: ComposeURLState | (() => ComposeURLState),
+  immediate = false,
+): void {
+  debouncedReplaceState(() => {
+    const state = typeof stateOrFn === "function" ? stateOrFn() : stateOrFn;
+    const q = new URLSearchParams();
+    q.set(MODE_KEY, "compose");
+    if (state.ratio) q.set("ar", state.ratio);
 
-  const cs = state.layers.map((L) => {
-    const e: Record<string, unknown> = { s: L.source };
-    if (L.blend && L.blend !== "normal") e.b = L.blend;
-    if (typeof L.opacity === "number" && L.opacity !== 1) e.o = Number(L.opacity.toFixed(3));
-    if (L.enabled === false) e.e = 0;
-    if (L.fit && L.fit !== "cover") e.f = L.fit;
-    if (L.transform && !(L.transform[0] === 0 && L.transform[1] === 0 && L.transform[2] === 1 && L.transform[3] === 0)) {
-      e.t = L.transform;
-    }
-    if (L.mask) e.m = L.mask;
-    if (L.genParams && Object.keys(L.genParams).length) e.p = L.genParams;
-    if (L.chain && L.chain.length) {
-      e.c = L.chain.map((c) => (c.mask ? [c.filter, c.params, c.mask] : [c.filter, c.params]));
-    }
-    return e;
-  });
-  q.set("cs", JSON.stringify(cs));
+    const cs = state.layers.map((L) => {
+      const e: Record<string, unknown> = { s: L.source };
+      if (L.blend && L.blend !== "normal") e.b = L.blend;
+      if (typeof L.opacity === "number" && L.opacity !== 1) e.o = Number(L.opacity.toFixed(3));
+      if (L.enabled === false) e.e = 0;
+      if (L.fit && L.fit !== "cover") e.f = L.fit;
+      if (L.transform && !(L.transform[0] === 0 && L.transform[1] === 0 && L.transform[2] === 1 && L.transform[3] === 0)) {
+        e.t = L.transform;
+      }
+      if (L.mask) e.m = L.mask;
+      if (L.genParams && Object.keys(L.genParams).length) e.p = L.genParams;
+      if (L.chain && L.chain.length) {
+        e.c = L.chain.map((c) => (c.mask ? [c.filter, c.params, c.mask] : [c.filter, c.params]));
+      }
+      return e;
+    });
+    q.set("cs", JSON.stringify(cs));
 
-  const url = `${location.pathname}?${q.toString()}${location.hash}`;
-  debouncedReplaceState(url, immediate);
+    return `${location.pathname}?${q.toString()}${location.hash}`;
+  }, immediate);
 }
 
 function decodeValue(raw: string): number | string | boolean {
